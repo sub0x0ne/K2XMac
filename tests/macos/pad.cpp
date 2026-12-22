@@ -24,7 +24,7 @@ int main() {
     CHECK(update()==0x80121107);
     window(true); focus(true);
     CHECK(call("cellPadGetInfo2",{info})==0 && status(4)==1 && status(12)==1);
-    CHECK(status(16)==0 && (status(68)&0x10)==0);
+    CHECK(status(16)==0 && (status(68)&0x10)==0 && (status(68)&4)==4);
     CHECK(call("cellPadSetPortSetting",{0,6})==0);
     CHECK(call("cellPadGetInfo2",{info})==0 && status(40)==6);
     CHECK(call("cellPadGetData",{1,data})==0x80121107);
@@ -56,6 +56,19 @@ int main() {
     CHECK(update()==0 && button(2)==0x28 && button(3)==0xc2 && button(8)==255);
     CHECK(button(4)==245 && button(5)==128 && button(6)==255 && button(7)==73);
     CHECK(button(14)==255 && button(15)==255 && button(19)==180 && button(20)==410 && button(23)==699);
+    // Hardware motion overrides the L1+R1 left-stick tilt fallback.
+    p.d2=0x0c; p.lx=255; p.motion=true; p.sx=420; p.sy=410;
+    controller(p);
+    CHECK(update()==0 && button(20)==420 && button(21)==410);
+    // Without hardware motion, holding L1+R1 tilts virtual Sixaxis from left stick X.
+    key(Key::WalkRight,false); key(Key::Square,false);
+    p.motion=false; p.sx=512; p.sy=399; p.lx=255;
+    controller(p);
+    CHECK(update()==0 && button(20)==625 && button(21)==512);
+    p.lx=0;
+    controller(p);
+    CHECK(update()==0 && button(20)==399 && button(21)==512);
+    key(Key::WalkRight,true); key(Key::Square,true);
     disconnect();
     CHECK(update()==0 && !button(2) && button(3)==128 && button(6)==255 && button(7)==128 && button(19)==0);
     focus(false); focus(true);

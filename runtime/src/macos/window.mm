@@ -65,6 +65,7 @@ bool window_paused() { return paused.load(); }
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    if (self.boot && self.window.isKeyWindow) mac_input_focus(true);
     layer.drawableSize = [view convertRectToBacking:view.bounds].size;
     // Leave AppKit's main thread free while the FIFO negotiates a drawable.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{

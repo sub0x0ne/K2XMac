@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${1:-$ROOT/build/gpu-arm64}"
 OUT_DIR="${2:-$ROOT/build/dist}"
-VERSION="${3:-1.1}"
+VERSION="${3:-1.1.1}"
 
 EXE="$BUILD_DIR/kz_headless"
 PPURECOMP="$BUILD_DIR/ppurecomp"
@@ -106,7 +106,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>${VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>${VERSION}.0</string>
+  <string>${VERSION}</string>
   <key>GCSupportsControllerUserInteraction</key>
   <true/>
   <key>LSArchitecturePriority</key>

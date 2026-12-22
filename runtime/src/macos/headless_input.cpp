@@ -2,7 +2,9 @@
 // AppKit publishes events on the main thread; the guest polls from FpPadThread.
 #include "hle.h"
 #include "pad_input.h"
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <mutex>
 
 namespace {
@@ -37,6 +39,15 @@ PadState poll() {
     s.ly=axis(Key::WalkUp,Key::WalkDown,s.ly);
     s.rx=axis(Key::LookLeft,Key::LookRight,s.rx);
     s.ry=axis(Key::LookUp,Key::LookDown,s.ry);
+    // Fallback for controllers without hardware motion sensors (Xbox, 8BitDo, keyboard):
+    // holding L1+R1 and steering left stick X tilts the virtual Sixaxis roll (-90..+90 deg).
+    if (!s.motion && (s.d2 & 0x0C) == 0x0C) {
+        const float turn = std::clamp((int(s.lx) - 128) / 127.0f, -1.0f, 1.0f);
+        const float a = turn * 1.5707963f;
+        auto axis10 = [](float v) -> u16 { return u16(std::clamp(int(std::lround(512.0f + v)), 0, 1023)); };
+        s.sx = axis10(113.0f * std::sin(a));
+        s.sy = axis10(-113.0f * std::cos(a));
+    }
     input.tapped=0; input.pending={};
     return s;
 }
@@ -108,9 +119,11 @@ HLE(cellPadGetInfo2) {
     for (u32 i=0;i<7;++i) st32(P(o+40+4*i),settings[i]);
     if (input.open) {
         st32(P(o+4),1); st32(P(o+12),1);
-        // Standard PS3 pad with pressure data, high precision sticks and
-        // actual motion only when sampled. Do not advertise rumble.
-        st32(P(o+68),0x0b | (input.pad.motion ? 4 : 0));
+        // Standard PS3 pad with pressure data, sensor mode (Sixaxis), and
+        // high-precision sticks. Always advertise sensor mode (bit 2 = 0x04)
+        // on connect because Killzone 2 caches device_capability once when
+        // port 0 connects; pads without hardware sensors use the L1+R1 tilt fallback.
+        st32(P(o+68),0x0f);
     }
     RET(OK);
 }

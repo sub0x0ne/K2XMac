@@ -51,9 +51,13 @@ void sample() {
     auto s=mac_gamepad_state(current.extendedGamepad);
     GCMotion* m=current.motion;
     if (motionReady && m) {
-        GCAcceleration a=m.acceleration;
-        // Apple +Z points out of the face. A level pad reads about -1 g on
-        // that axis, corresponding to the PS3's neutral Y reading of 399.
+        GCAcceleration a = m.hasGravityAndUserAcceleration
+            ? GCAcceleration{ m.gravity.x + m.userAcceleration.x,
+                              m.gravity.y + m.userAcceleration.y,
+                              m.gravity.z + m.userAcceleration.z }
+            : m.acceleration;
+        // Apple +X right, +Y forward, +Z up; gravity at rest is (0, 0, -1).
+        // Clockwise roll puts gravity along +X -> sx = 512 + 113, sy = 512.
         s.sx=sensor(113*a.x); s.sy=sensor(113*a.z); s.sz=sensor(-113*a.y);
         if (m.hasRotationRate) s.sg=sensor(-m.rotationRate.z*123/1.5707963267948966);
         s.motion=true;
@@ -62,7 +66,10 @@ void sample() {
 }
 void motionEnabled(bool enable) {
     GCMotion* m=current.motion;
-    if (m.sensorsRequireManualActivation) m.sensorsActive=enable;
+    if (m) {
+        m.sensorsActive=enable;
+        if (enable && !m.sensorsRequireManualActivation) motionReady=true;
+    }
     if (!enable) motionReady=false;
 }
 void detach() {
@@ -87,8 +94,9 @@ void attach(GCController* device) {
     };
     motionEnabled(focused);
     sample();
-    std::fprintf(stderr,"controller: %s (%s) on port 0\n",device.vendorName.UTF8String ?: "gamepad",
-                 device.productCategory.UTF8String ?: "extended");
+    std::fprintf(stderr,"controller: %s (%s) on port 0%s\n",device.vendorName.UTF8String ?: "gamepad",
+                 device.productCategory.UTF8String ?: "extended",
+                 device.motion ? " (motion sensors available)" : "");
 }
 }
 

@@ -6,7 +6,7 @@ It is not a PS3 emulator: Killzone 2's original PowerPC (PPU) and SPU code is st
 
 > **Legal Notice:** K2XMac contains no copyrighted game code, data, shaders, textures, video, or audio. You must supply your own legal copy of Killzone 2 (decrypted `EBOOT.elf`, disc data, and update files). K2XMac does not decrypt anything.
 
-**[Download K2XMac 1.1 (`K2XMac.app`)](../../releases/latest)** · **[Technical Port Notes (`docs/MACOS.md`)](docs/MACOS.md)** · **[Upstream K2XPC](https://github.com/dodoflump/K2XPC)**
+**[Download K2XMac 1.1.1 (`K2XMac.app`)](../../releases/latest)** · **[Technical Port Notes (`docs/MACOS.md`)](docs/MACOS.md)** · **[Upstream K2XPC](https://github.com/dodoflump/K2XPC)**
 
 ---
 
@@ -21,7 +21,7 @@ It is not a PS3 emulator: Killzone 2's original PowerPC (PPU) and SPU code is st
 - **GPU Compute Post-Processing & 60/120 fps Fixes:** Motion blur, depth of field, bloom, lens reflections, vignette, and film grain run on the GPU via Metal compute shaders (`post.comp`) instead of SPU readbacks, alongside 60+ fps animation skeleton, muzzle-flash lifetime, surround-mix, and RSX report-wait hooks.
 - **Zero-Stutter Precompiled Metal Shader Cache:** Extracts all 3,629 shader programs from your copy of the game and precompiles all 4,507 campaign pipelines (`--prepare-shaders`) into `driver_cache.bin`, eliminating gameplay shader-compilation stalls.
 - **Smooth 30 fps Cinematics:** VideoToolbox H.264 decoding with bitstream-level POC (`pic_order_cnt`) B-frame reordering (handling Killzone 2's invalid AVI timestamps) and automatic 30 fps (`29.97 Hz`) locking during pre-rendered FMV playback before returning seamlessly to your gameplay frame cap.
-- **Native CoreAudio & GameController:** Lock-free SPSC ring buffer feeding CoreAudio `AudioUnit` (`kAudioUnitSubType_DefaultOutput`) at 48 kHz with 0 underruns, plus DualSense / Apple GameController support.
+- **Native CoreAudio & GameController (with Sixaxis Gyro):** Lock-free SPSC ring buffer feeding CoreAudio `AudioUnit` (`kAudioUnitSubType_DefaultOutput`) at 48 kHz with 0 underruns, plus Apple GameController support for DualSense, DualShock 4, Xbox, 8BitDo, and other standard gamepads — including hardware Sixaxis motion/gyro (`GCMotion`) and an `L1+R1 + Left Stick` tilt fallback for non-gyro controllers.
 - **Self-Contained `K2XMac.app` Bundle with Automatic First-Run Setup:** Bundles `K2XMac`, `ppurecomp`, `@executable_path/../Frameworks/libMoltenVK.dylib`, `AppIcon.icns`, and the open-source headers/generators needed to automatically compile `libkz_module.dylib` and precompile the Metal shader cache into `~/Library/Application Support/K2XMac/<title_id>/` on first run — no git clone, CMake, or terminal commands required.
 
 ---
@@ -89,7 +89,7 @@ Additional runtime telemetry observed across multi-minute sessions (9,000–15,0
 
 ## Quick Start (`K2XMac.app`)
 
-1. Download **`K2XMac-1.1-arm64.zip`** from [Releases](../../releases/latest), unzip it, and move `K2XMac.app` to `/Applications` (or any folder).
+1. Download **`K2XMac-1.1.1-arm64.zip`** from [Releases](../../releases/latest), unzip it, and move `K2XMac.app` to `/Applications` (or any folder).
 2. If macOS Gatekeeper blocks the ad-hoc signed app on first open, clear quarantine once:
    ```sh
    xattr -dr com.apple.quarantine /Applications/K2XMac.app
@@ -149,7 +149,7 @@ build/gpu-arm64/kz_headless --prepare-shaders \
 build/gpu-arm64/kz_headless
 
 # Or package a self-contained K2XMac.app and release zip
-tools/macos/package_app.sh build/gpu-arm64 build/dist 1.1
+tools/macos/package_app.sh build/gpu-arm64 build/dist 1.1.1
 open build/dist/K2XMac.app
 ```
 
