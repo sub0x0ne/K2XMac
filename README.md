@@ -1,146 +1,149 @@
-<p align="center"><img src="assets/title.svg" alt="K2XPC: Killzone 2 on PC" width="760"></p>
+# K2XMac
 
-**K2XPC runs Killzone 2 natively on Windows, built from your own copy of the game.** It is not an emulator: the game's original
-PS3 code (the main processor and all of its SPU programs) is translated into native x86-64 code on your PC, and its graphics run
-on a Vulkan renderer of our own. You get the original game, at the original engine's pace, at the frame rates and resolutions
-of a modern PC, and it looks the way it did on the PS3. **Both the European and the US version are supported.**
+**K2XMac** is a native **macOS Apple Silicon (`arm64`)** port of [K2XPC](https://github.com/dodoflump/K2XPC), running **Killzone 2** natively on Apple Silicon Macs from your own copy of the game.
 
-![Campaign progress: 100%](assets/campaign_progress.svg)
+It is not a PS3 emulator: Killzone 2's original PowerPC (PPU) and SPU code is statically recompiled ahead of time into native `arm64` machine code (`libkz_module.dylib`), running on a native macOS runtime with Metal graphics (via Vulkan 1.1 / MoltenVK), CoreAudio, VideoToolbox, and Apple GameController support.
 
-The whole campaign has been played through on K2XPC, from the first mission to the final fight.
+> **Legal Notice:** K2XMac contains no copyrighted game code, data, shaders, textures, video, or audio. You must supply your own legal copy of Killzone 2 (decrypted `EBOOT.elf`, disc data, and update files). K2XMac does not decrypt anything.
 
-> K2XPC contains nothing of the game: no code, no data, no pictures, no sound. You need your own copy of Killzone 2 and its
-> updates. K2XPC never decrypts anything.
-
-**[Download K2XPC 1.0.3](../../releases/latest)** · **[How to set it up (video)](https://youtu.be/cZdSGMUft-o)** · **[Showcase (video)](https://www.youtube.com/watch?v=HRAVSuuN7tU)**
+**[Download K2XMac 1.0 (`K2XMac.app`)](../../releases/latest)** · **[Technical Port Notes (`docs/MACOS.md`)](docs/MACOS.md)** · **[Upstream K2XPC](https://github.com/dodoflump/K2XPC)**
 
 ---
 
-## Screenshots
+## Highlights of the macOS Build
 
-![K2XPC on an RTX 3080 and i7-13700KF at 1440p, 104 fps](assets/screenshot1.png)
-*RTX 3080 and i7-13700KF at 1440p: 104 fps with the FPS counter on.*
-
-![K2XPC on an RTX 3080 and i7-13700KF at 4K with 4K post-processing](assets/screenshot2.png)
-*RTX 3080 and i7-13700KF at 4K with post-processing at 4K too, frame rate set to 60. The prompt shows the mouse button, as it does when you play with mouse and keyboard.*
+- **Native ARM64 Static Recompilation:** PPU and SPU workloads compile to native Apple Silicon code (`Clang` + `SIMDe` + ARM64 FP/SPU shims), with `PPU_ORIG` hook exports (`tools/ppurecomp/hooks_mac.txt`) enabling runtime hooks cleanly across `dlopen`.
+- **Full Upstream Vulkan 1.1 Renderer on Metal (MoltenVK):**
+  - 16 KiB Apple Silicon host-page write/read watch (`mprotect` + `SIGBUS`/`SIGSEGV` ARM64 `ESR` WnR handling)
+  - ARM64 NEON byte-swap and texture/index conversion paths
+  - CoreGraphics + CoreText rendering for the in-game FPS / frame-time performance monitor and overlays
+  - Portable `VK_KHR_portability_subset` support (automatic triangle-fan/polygon expansion, `D32_SFLOAT_S8_UINT` depth/stencil translation)
+- **GPU Compute Post-Processing & 60/120 fps Fixes:** Motion blur, depth of field, bloom, lens reflections, vignette, and film grain run on the GPU via Metal compute shaders (`post.comp`) instead of SPU readbacks, alongside 60+ fps animation skeleton, muzzle-flash lifetime, surround-mix, and RSX report-wait hooks.
+- **Zero-Stutter Precompiled Metal Shader Cache:** Extracts all 3,629 shader programs from your copy of the game and precompiles all 4,507 campaign pipelines (`--prepare-shaders`) into `driver_cache.bin`, eliminating gameplay shader-compilation stalls.
+- **Smooth 30 fps Cinematics:** VideoToolbox H.264 decoding with bitstream-level POC (`pic_order_cnt`) B-frame reordering (handling Killzone 2's invalid AVI timestamps) and automatic 30 fps (`29.97 Hz`) locking during pre-rendered FMV playback before returning seamlessly to your gameplay frame cap.
+- **Native CoreAudio & GameController:** Lock-free SPSC ring buffer feeding CoreAudio `AudioUnit` (`kAudioUnitSubType_DefaultOutput`) at 48 kHz with 0 underruns, plus DualSense / Apple GameController support.
+- **Self-Contained `K2XMac.app` Bundle:** Bundles `K2XMac`, `ppurecomp`, `@executable_path/../Frameworks/libMoltenVK.dylib`, `AppIcon.icns`, `hooks_mac.txt`, and `pipelines.k2x` with zero Homebrew runtime dependencies.
 
 ---
 
-## Supported versions
+## Native macOS Launcher
 
-| Region | Disc | Update | Status |
-|---|---|---|---|
-| Europe | BCES00081 | 1.29, with 1.28's data | Supported: the campaign played from start to finish |
-| USA | BCUS98116 | 1.29, with 1.28's data | Supported: the same game, tested less than the European version |
+Launching **`K2XMac.app`** (or running `kz_headless` with no arguments / `--launcher`) opens a native Cocoa configuration dialog before starting the game:
 
-## Faithful to the PS3
-
-K2XPC is checked directly against a real PS3, not against memory of how the game looked.
-
-- **The game's own shaders**: every one of the game's 3,629 shader programs is translated from your copy to Vulkan. Nothing is
-  remade, replaced or "remastered".
-- **Compared with a real PS3**: frames of the opening cutscene were lined up with a recording of the game running on a PS3. Colour
-  agrees within 5 % in every channel, with a brightness correlation of up to 0.995. Whenever something looked off, the same spot
-  was played on a real PS3 side by side; where the PS3 shows it too (like a flicker on one floor), it stays, because that is the
-  original game.
-- **Post-processing matches the console's own code**: motion blur, depth of field, bloom and the rest were checked frame by frame
-  against the PS3's SPU programs over about 130,000 frames in nine missions. At most 0.3 % of the values differ, by 1 step of 255.
-- **ORIGINAL means original**: with the graphics options on ORIGINAL you get the console's own 2x anti-aliasing and filter, and its
-  post-processing resolution, just at your resolution and frame rate.
-
-## Built for speed
-
-K2XPC was optimised from the ground up. Corinth Sands, the heaviest stretch of the first mission, with no frame limit
-(RTX 3080 and i7-13700KF, graphics options on ORIGINAL). The performance of each tested PC while playing is under
-[Tested on](#tested-on).
-
-| Resolution | Average fps | 1 % low |
+### Video Options
+| Option | Values | Notes |
 |---|---|---|
-| 1280x720 | 245 | 155 |
-| 2560x1440 | 234 | 146 |
-| 3840x2160 | 208 | 146 |
+| **Render Resolution** | `720p (1280×720)`, `1080p (1920×1080)`, `1440p (2560×1440)`, `4K (3840×2160)` | Sets internal 16:9 render resolution (`KZ_HEIGHT`) |
+| **Frame Cap** | `30 fps`, `60 fps`, `120 fps`, `Unlocked` | Sets gameplay frame cap (`KZ_FPS`). Pre-rendered cinematics remain locked to `30 fps` (`29.97 Hz`) automatically. |
+| **Enable V-Sync** | Toggle (`On` / `Off`) | Selects Vulkan `FIFO` + `CAMetalLayer.displaySyncEnabled` when enabled, or `IMMEDIATE` / `MAILBOX` when disabled (`KZ_VSYNC`) |
+| **Display Performance Monitor** | Toggle (`On` / `Off`) | Toggles the in-game detailed FPS, frame-time, and GPU-time overlay (`KZ_COUNTER=2` / `0`) |
 
-- **Native code, no interpreter**: both the main game code and all of its SPU programs are translated ahead of time, once, on your PC.
-- **Multithreaded from top to bottom**: the PS3's SPU work runs on up to six worker threads, plus helpers for the engine's tasks,
-  sized to your processor. Four-core, eight-thread processors are taken into account too.
-- **Post-processing on the GPU**: motion blur, depth of field, bloom, lens flares, vignette and film grain run as compute shaders,
-  checked against the console's own SPU code frame by frame.
-- **No shader stutter**: the first launch prepares every shader and pipeline the campaign uses, so nothing compiles while you play.
-- **Fast first launch**: building the game code takes about a minute on a fast PC, using as many threads as you choose.
-
-## Graphics options
-
-- Aspect ratio: automatic (your screen's), 16:9, 16:10, 21:9 or 32:9. Wider screens see more at the sides; the HUD, menus and films keep
-  their shape.
-- Resolution from 1280x720 up to 3840x2160, or 5120x1440 on the widest screens, in windowed, borderless or fullscreen mode. The first
-  start uses your screen's own.
-- Frame rate: 30, 45, 60, 75, 90, 120, your monitor's refresh rate, half of it, or uncapped.
-- Cutscene frame rate: original (30 fps, as on the console) or unlocked to your frame rate.
-- MSAA: original, off, 2x, 4x or 8x.
-- Post-processing resolution from the original 640x360 up to full resolution, and a switch for each effect.
-- Field of view, weapon field of view and aiming field of view.
-- An FPS counter, simple or detailed (1 % low, longest frame, frame graph), drawn in the style of the game's menus.
-
-## Controls
-
-- **Mouse and keyboard, built in**: raw mouse input that moves the view every frame, every action rebindable, mouse,
-  aiming and vehicle sensitivity with exact values, invert, hold or toggle for aim, sprint and crouch, sniper zoom on the wheel,
-  grenade switching, and the game's valve and charge sections played with the mouse. Prompts show your keys.
-- **Controllers**: Xbox controllers with Xbox button prompts, the DualShock 4 with its motion sensors (as on the PS3), and the
-  DualSense. Vibration on or off.
-- **Reduced input delay**: an option that cuts controller latency from about 70 ms to about 19 ms.
-
-## Also included
-
-- **Surround sound**: 5.1 and 7.1, chosen from your Windows speaker setup.
-- **16 languages**, including the game's own voices in French, Italian, German, Spanish, Polish and Russian. All of K2XPC's own
-  menus and prompts are translated too.
-- **A launcher** that finds your game files, builds the game once, and starts it. Put the game and both updates in one folder and
-  it tells you what is there and what is missing.
-- **Bugs fixed that the console never showed**, such as a crash in The Cruiser's landing bay at high frame rates.
-- **F9 bug reports**: press F9 to save a picture and a recording of the frame for anyone helping you.
-
-## Tested on
-
-| PC | Graphics | Processor | Performance |
-|---|---|---|---|
-| Desktop | NVIDIA GeForce RTX 3080 (10 GB) | Intel Core i7-13700KF | 120 fps locked at 1440p, 80 to 90 fps constant at 4K |
-| Desktop | AMD Radeon RX 6700 XT | AMD Ryzen 7 5800X3D | 90 fps nearly locked at 1440p, 60 fps locked at 4K |
-| Handheld | ASUS ROG Ally | AMD Ryzen Z1 Extreme | 60 fps nearly locked at 900p (25 W), 30 fps locked at 15 W |
-
-## What you need
-
-- Windows 10 or 11 (64-bit), a graphics card with Vulkan, a processor with AVX2 (Intel Core 4th generation or newer, AMD Ryzen or
-  newer), about 300 MB of free space plus your game files. K2XPC is built for AVX2 and does not start without it.
-- Your own Killzone 2: the European disc **BCES00081** or the USA disc **BCUS98116**, copied to your PC (the folder with PS3_GAME).
-  The USA version has been tested less than the European one.
-- **Update 1.29**, with its EBOOT decrypted and saved as `USRDIR\EBOOT.elf`.
-- **Update 1.28's data** (`added_data_ps3.psarc` and `patch_data_ps3`). Update 1.29 holds only the new EBOOT.
-
-### Tools for the updates
-
-K2XPC does not decrypt or install anything. These third-party tools can, from your own update files:
-
-- **[PyKG](https://github.com/AphelionWasTaken/PyKG)**: extracts the update packages (.pkg).
-- **[PS3 Binary Decrypter](https://www.mediafire.com/file/bhr6wwhpa6l7kwb/PS3_Binary_Decrypter.rar/file)**: decrypts the update's EBOOT.BIN to EBOOT.elf.
-- **Or [RPCS3](https://rpcs3.net)**: install the updates in RPCS3, then use its *Utilities > Decrypt PS3 Binaries* on the EBOOT.BIN.
-
-## Setup
-
-1. Download **K2XPC 1.0.3** from [Releases](../../releases/latest) and unzip it somewhere you can write to (not Program Files).
-2. Put the game, update 1.29 and update 1.28's data in the folder **UPDATE AND GAME DATA HERE**, in folders of any name.
-   The text file in that folder shows an example.
-3. Start **K2XPC.exe**. It checks the folder, then **BUILD GAME CODE** builds the game for your PC, once.
-4. **PLAY**.
-
-The [setup video](https://youtu.be/cZdSGMUft-o) walks through every step.
-
-## Source code
-
-The source of K2XPC is in this repository, and comes with each release (*K2XPC-source-1.0.3.zip*). It is built locally with
-CMake, Ninja and clang-cl; see [docs/BUILD.md](docs/BUILD.md). The game itself is never part of it.
+### Game
+| Option | Description |
+|---|---|
+| **Game Disc Folder** | Folder browser (`Browse…`) for your Killzone 2 disc root (`PS3_GAME/`). Displays live `PARAM.SFO` title/version detection and normalizes subfolder selections automatically. |
+| **Update Folder (Optional)** | Folder browser (`Browse…` / `Clear`) for your decrypted update folder (`USRDIR/EBOOT.elf`). Displays live `APP_VER` detection; leave empty to boot the base disc `EBOOT.elf`. |
+| **Launch & Exit** | Validates paths, locates `libkz_module.dylib` (with a native file picker fallback if moved outside the build tree), persists settings to `~/Library/Application Support/K2XMac/launcher.conf`, and launches the Metal game window. |
 
 ---
 
-*Killzone is a trademark of Sony Interactive Entertainment. K2XPC is a fan project, not made or endorsed by Sony Interactive
-Entertainment or Guerrilla Games. It contains no part of the game.*
+## Testing & Performance
+
+### Retail Gameplay Benchmarks (Apple M5 Pro, macOS `arm64`, `BCUS98116` v1.29)
+
+Tested live in-game with a DualSense controller, CoreAudio enabled, 1080p GPU compute post-processing active, and the precompiled 4,507-pipeline Metal shader cache:
+
+| Mode | Resolution | Measured FPS | Avg / Median Frame Time | 99th Percentile | GPU Time | Shader Stalls | Audio Underruns |
+|---|---|---|---:|---:|---:|---:|---:|
+| **Pre-rendered FMV** (`GameIntro`) | 1080p (auto 30 fps lock) | **30.0 fps** | 33.37 / 33.47 ms | 34.1 ms | ~2.9 ms | 0 (`0 us`) | 0 |
+| **Gameplay (60 fps cap, V-Sync On)** | 1920×1080 | **59.9–60.0 fps** | 16.68 / 16.68 ms | 17.3–17.7 ms | 9.6–10.1 ms | 0 (`0 us`) | 0 |
+| **Gameplay (120 fps cap, V-Sync On)** | 1920×1080 | **93–112 fps** | 8.93–10.77 ms | 9.6–12.9 ms | 6.4–7.9 ms | 0 (`0 us`) | 0 |
+
+Additional runtime telemetry observed across multi-minute sessions (9,000–15,000+ frames):
+- **Draw call CPU cost:** `0.76–0.89 µs/draw` on the command-queue thread.
+- **GPU post-processing:** Full 50-step `1920×1080` compute graph (`36 MB` mirror buffer), reducing gameplay guest surface readbacks from `20,371` (SPU path) down to **`1`**.
+- **CoreAudio stability:** `0` underruns across all sessions, `1280/1280` frames steady, `±5–7 ppm` clock drift.
+
+### Automated Verification Suites
+
+| Suite | Result | What It Verifies |
+|---|---|---|
+| `rsx_tests --no-validate` (MoltenVK / M5 Pro) | **290 / 290 checks passed** (0 failures, 0 validation errors) | Clears, depth/stencil bytes, vertex formats, interpolation, primitive expansion, blending, textures, constants, MRT targets, MSAA, surfaces, shared memory, transfers |
+| `gcm_host_tests` (MoltenVK / M5 Pro) | **Passed** | Real GCM memory mapping, FIFO clears, 4,096 pixels & row padding, ProMotion refresh detection |
+| `decoders_host_tests` (VideoToolbox) | **Passed** | H.264 decode + POC B-frame display-order reordering (both explicit PTS and invalid `~0` AVI timestamps) + 48 kHz AC-3 decode |
+| `audio_host_tests` (CoreAudio & silent sink) | **Passed** | 8-port SPU mixer, CoreAudio `DefaultOutput` 48 kHz stream, clock drift, latency reporting |
+| `ctest` (`build/gpu-arm64`) | **20 / 20 passed** | PPU snippets, SPU semantics/shifts/DP, FP shims, fibers, runtime, SPURS, filesystem, storage, fonts, offline, pad, sysutil, module loader, ELF boot |
+| `ctest` (`build/mac` CPU-only) | **21 / 21 passed** | Full non-MoltenVK regression check |
+| `K2XMac.app` bundle verification | **Passed** | `otool -L` / `LC_RPATH` portability check, strict deep `codesign --verify`, `AppIcon.icns` validation, standalone `--boot` smoke test |
+
+---
+
+## Requirements
+
+- **Mac:** Apple Silicon (`arm64`) running **macOS 14.0+**
+- **Your own copy of Killzone 2:**
+  - Disc folder (`BCUS98116` USA or `BCES00081` Europe) containing `PS3_GAME/`
+  - Update **1.29** (with decrypted `USRDIR/EBOOT.elf`) + Update **1.28** data (`added_data_ps3.psarc` and `patch_data_ps3`)
+- **For building from source:** Xcode Command Line Tools, Python 3.9+, CMake 3.25+, Ninja, MoltenVK + Vulkan/SPIR-V headers, and `glslc` (`brew install shaderc`).
+
+---
+
+## Building from Source & Packaging `K2XMac.app`
+
+### 1. Configure & build the macOS GPU runtime
+```sh
+cmake -S . -B build/gpu-arm64 -G Ninja \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DKZ_MOLTENVK=ON \
+  -DKZ_UPSTREAM_GPU=ON
+cmake --build build/gpu-arm64 --target ppurecomp kz_headless rsx_tests
+```
+
+### 2. Recompile your game module (`libkz_module.dylib`) with macOS hooks
+```sh
+# Generate hooked PPU and SPU sources from your decrypted v1.29 EBOOT.elf
+build/gpu-arm64/ppurecomp "/path/to/Updates/USRDIR/EBOOT.elf" \
+  build/bcus98116/generated/ppu tools/ppurecomp/hooks_mac.txt
+python3 tools/spurecomp/spurecomp.py "/path/to/Updates/USRDIR/EBOOT.elf" \
+  build/bcus98116/generated/spu
+
+# Compile libkz_module.dylib
+cmake -S . -B build/bcus98116/native -G Ninja \
+  -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=OFF \
+  -DKZ_MODULE_SOURCES="$PWD/build/bcus98116/generated"
+cmake --build build/bcus98116/native --target kz_module
+```
+
+### 3. Extract & precompile the Metal shader cache (recommended)
+```sh
+python3 tools/shaders/prepare.py \
+  "/path/to/Disc/PS3_GAME/USRDIR/data_ps3.psarc" \
+  "/path/to/Updates/USRDIR/EBOOT.elf" \
+  runtime/game/shaders/pipelines.k2x \
+  build/bcus98116/shaders/programs.bin \
+  build/bcus98116/gpu-cache \
+  --patches "/path/to/Updates/USRDIR/patch_data_ps3"
+
+build/gpu-arm64/kz_headless --prepare-shaders \
+  build/bcus98116/gpu-cache \
+  build/bcus98116/shaders/programs.bin
+```
+
+### 4. Package `K2XMac.app` or run directly
+```sh
+# Launch directly via the native macOS launcher
+build/gpu-arm64/kz_headless
+
+# Or package a self-contained K2XMac.app and release zip
+tools/macos/package_app.sh build/gpu-arm64 build/dist 1.0
+open build/dist/K2XMac.app
+```
+
+For full technical details, CPU-only builds, and test targets, see [docs/MACOS.md](docs/MACOS.md).
+
+---
+
+*Killzone is a trademark of Sony Interactive Entertainment. K2XMac is a fan port of [K2XPC](https://github.com/dodoflump/K2XPC), not made or endorsed by Sony Interactive Entertainment or Guerrilla Games. It contains no part of the game.*
