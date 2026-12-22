@@ -6,7 +6,7 @@ It is not a PS3 emulator: Killzone 2's original PowerPC (PPU) and SPU code is st
 
 > **Legal Notice:** K2XMac contains no copyrighted game code, data, shaders, textures, video, or audio. You must supply your own legal copy of Killzone 2 (decrypted `EBOOT.elf`, disc data, and update files). K2XMac does not decrypt anything.
 
-**[Download K2XMac 1.0 (`K2XMac.app`)](../../releases/latest)** · **[Technical Port Notes (`docs/MACOS.md`)](docs/MACOS.md)** · **[Upstream K2XPC](https://github.com/dodoflump/K2XPC)**
+**[Download K2XMac 1.1 (`K2XMac.app`)](../../releases/latest)** · **[Technical Port Notes (`docs/MACOS.md`)](docs/MACOS.md)** · **[Upstream K2XPC](https://github.com/dodoflump/K2XPC)**
 
 ---
 
@@ -22,7 +22,7 @@ It is not a PS3 emulator: Killzone 2's original PowerPC (PPU) and SPU code is st
 - **Zero-Stutter Precompiled Metal Shader Cache:** Extracts all 3,629 shader programs from your copy of the game and precompiles all 4,507 campaign pipelines (`--prepare-shaders`) into `driver_cache.bin`, eliminating gameplay shader-compilation stalls.
 - **Smooth 30 fps Cinematics:** VideoToolbox H.264 decoding with bitstream-level POC (`pic_order_cnt`) B-frame reordering (handling Killzone 2's invalid AVI timestamps) and automatic 30 fps (`29.97 Hz`) locking during pre-rendered FMV playback before returning seamlessly to your gameplay frame cap.
 - **Native CoreAudio & GameController:** Lock-free SPSC ring buffer feeding CoreAudio `AudioUnit` (`kAudioUnitSubType_DefaultOutput`) at 48 kHz with 0 underruns, plus DualSense / Apple GameController support.
-- **Self-Contained `K2XMac.app` Bundle:** Bundles `K2XMac`, `ppurecomp`, `@executable_path/../Frameworks/libMoltenVK.dylib`, `AppIcon.icns`, `hooks_mac.txt`, and `pipelines.k2x` with zero Homebrew runtime dependencies.
+- **Self-Contained `K2XMac.app` Bundle with Automatic First-Run Setup:** Bundles `K2XMac`, `ppurecomp`, `@executable_path/../Frameworks/libMoltenVK.dylib`, `AppIcon.icns`, and the open-source headers/generators needed to automatically compile `libkz_module.dylib` and precompile the Metal shader cache into `~/Library/Application Support/K2XMac/<title_id>/` on first run — no git clone, CMake, or terminal commands required.
 
 ---
 
@@ -43,7 +43,7 @@ Launching **`K2XMac.app`** (or running `kz_headless` with no arguments / `--laun
 |---|---|
 | **Game Disc Folder** | Folder browser (`Browse…`) for your Killzone 2 disc root (`PS3_GAME/`). Displays live `PARAM.SFO` title/version detection and normalizes subfolder selections automatically. |
 | **Update Folder (Optional)** | Folder browser (`Browse…` / `Clear`) for your decrypted update folder (`USRDIR/EBOOT.elf`). Displays live `APP_VER` detection; leave empty to boot the base disc `EBOOT.elf`. |
-| **Launch & Exit** | Validates paths, locates `libkz_module.dylib` (with a native file picker fallback if moved outside the build tree), persists settings to `~/Library/Application Support/K2XMac/launcher.conf`, and launches the Metal game window. |
+| **Build & Launch / Rebuild Cache…** | On first run (or when `EBOOT.elf` changes), automatically recompiles `libkz_module.dylib`, extracts shaders, and precompiles all ~4,500 Metal pipelines into `~/Library/Application Support/K2XMac/<title_id>/` with a live progress window and Cancel support. Subsequent launches start immediately. Settings persist to `~/Library/Application Support/K2XMac/launcher.conf`. |
 
 ---
 
@@ -81,10 +81,21 @@ Additional runtime telemetry observed across multi-minute sessions (9,000–15,0
 ## Requirements
 
 - **Mac:** Apple Silicon (`arm64`) running **macOS 14.0+**
+- **Xcode Command Line Tools:** Required once on first run (`xcode-select --install`) for `clang++` and `python3` to compile your local `libkz_module.dylib` and extract shaders.
 - **Your own copy of Killzone 2:**
   - Disc folder (`BCUS98116` USA or `BCES00081` Europe) containing `PS3_GAME/`
   - Update **1.29** (with decrypted `USRDIR/EBOOT.elf`) + Update **1.28** data (`added_data_ps3.psarc` and `patch_data_ps3`)
-- **For building from source:** Xcode Command Line Tools, Python 3.9+, CMake 3.25+, Ninja, MoltenVK + Vulkan/SPIR-V headers, and `glslc` (`brew install shaderc`).
+- **For building `K2XMac.app` from source:** CMake 3.25+, Ninja, MoltenVK + Vulkan/SPIR-V headers, and `glslc` (`brew install shaderc`).
+
+## Quick Start (`K2XMac.app`)
+
+1. Download **`K2XMac-1.1-arm64.zip`** from [Releases](../../releases/latest), unzip it, and move `K2XMac.app` to `/Applications` (or any folder).
+2. If macOS Gatekeeper blocks the ad-hoc signed app on first open, clear quarantine once:
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/K2XMac.app
+   ```
+3. Open **`K2XMac.app`**, select your **Game Disc Folder** and **Update Folder**, choose your video options, and click **Build & Launch**.
+4. On first run, K2XMac automatically compiles `libkz_module.dylib`, extracts `programs.bin`, and precompiles all Metal shaders into `~/Library/Application Support/K2XMac/<title_id>/` (~5 minutes once), then launches straight into Killzone 2. Every launch after that is instant.
 
 ---
 
@@ -138,7 +149,7 @@ build/gpu-arm64/kz_headless --prepare-shaders \
 build/gpu-arm64/kz_headless
 
 # Or package a self-contained K2XMac.app and release zip
-tools/macos/package_app.sh build/gpu-arm64 build/dist 1.0
+tools/macos/package_app.sh build/gpu-arm64 build/dist 1.1
 open build/dist/K2XMac.app
 ```
 

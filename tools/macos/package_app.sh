@@ -7,12 +7,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${1:-$ROOT/build/gpu-arm64}"
 OUT_DIR="${2:-$ROOT/build/dist}"
-VERSION="${3:-1.0}"
+VERSION="${3:-1.1}"
 
 EXE="$BUILD_DIR/kz_headless"
 PPURECOMP="$BUILD_DIR/ppurecomp"
 MOLTENVK="${KZ_MOLTENVK_DYLIB:-$ROOT/build/mvk/lib/libMoltenVK.dylib}"
-ICON_PNG="$ROOT/runtime/res/k2xpc_1024.png"
+ICON_PNG="$ROOT/runtime/res/k2xmac_1024.png"
 
 for req in "$EXE" "$PPURECOMP" "$MOLTENVK" "$ICON_PNG"; do
   if [[ ! -f "$req" ]]; then
@@ -30,9 +30,27 @@ cp "$PPURECOMP" "$APP/Contents/MacOS/ppurecomp"
 chmod +x "$APP/Contents/MacOS/K2XMac" "$APP/Contents/MacOS/ppurecomp"
 cp "$MOLTENVK" "$APP/Contents/Frameworks/libMoltenVK.dylib"
 
-# Copy non-proprietary helper files needed for building user game modules & shader caches.
-cp "$ROOT/tools/ppurecomp/hooks_mac.txt" "$APP/Contents/Resources/hooks_mac.txt"
-cp "$ROOT/runtime/game/shaders/pipelines.k2x" "$APP/Contents/Resources/pipelines.k2x"
+# Bundle open-source SDK resources so K2XMac.app can automatically compile
+# libkz_module.dylib and precompile Metal shaders on first launch (no game assets included).
+SDK="$APP/Contents/Resources/sdk"
+mkdir -p "$SDK/include/kz" "$SDK/simde" "$SDK/tools/ppurecomp" "$SDK/tools/spurecomp" "$SDK/tools/shaders" "$SDK/tools/psarc" "$SDK/tools/versions"
+cp "$ROOT/runtime/include/kz/"*.h "$SDK/include/kz/"
+SIMDE_SRC="${KZ_SIMDE_DIR:-$ROOT/build/simde}"
+if [[ ! -d "$SIMDE_SRC/simde" ]]; then
+  SIMDE_SRC="$BUILD_DIR/_deps/simde-src"
+fi
+if [[ ! -d "$SIMDE_SRC/simde" ]]; then
+  echo "error: SIMDe headers not found (set KZ_SIMDE_DIR)" >&2
+  exit 1
+fi
+cp -R "$SIMDE_SRC/simde" "$SDK/simde/"
+cp "$ROOT/runtime/game/game_module.cpp" "$SDK/game_module.cpp"
+cp "$ROOT/runtime/game/shaders/pipelines.k2x" "$SDK/pipelines.k2x"
+cp "$ROOT/tools/ppurecomp/hooks_mac.txt" "$SDK/tools/ppurecomp/hooks_mac.txt"
+cp "$ROOT/tools/spurecomp/"*.py "$SDK/tools/spurecomp/"
+cp "$ROOT/tools/shaders/"*.py "$SDK/tools/shaders/"
+cp "$ROOT/tools/psarc/psarc.py" "$SDK/tools/psarc/psarc.py"
+cp "$ROOT/tools/versions/pspatch.py" "$SDK/tools/versions/pspatch.py"
 
 # Relocate RPATHs so K2XMac loads the bundled libMoltenVK.dylib from anywhere on disk.
 while IFS= read -r rpath; do

@@ -1,15 +1,17 @@
-// Native AppKit launcher dialog for K2XMac.
+// Native AppKit launcher and first-run build progress dialog for K2XMac.
 #include "launcher.h"
+#include "game_builder.h"
 #import <Cocoa/Cocoa.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <mach-o/dyld.h>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -58,16 +60,6 @@ std::string sfo_lookup(const fs::path& path, const char* key) {
     return {};
 }
 
-fs::path executable_dir() {
-    uint32_t size = 0;
-    _NSGetExecutablePath(nullptr, &size);
-    std::string buf(size, '\0');
-    if (_NSGetExecutablePath(buf.data(), &size) != 0) return fs::current_path();
-    std::error_code ec;
-    fs::path p = fs::weakly_canonical(fs::path(buf.c_str()), ec);
-    return ec ? fs::path(buf.c_str()).parent_path() : p.parent_path();
-}
-
 fs::path app_support_dir() {
     const char* home = std::getenv("HOME");
     fs::path base = home && *home ? fs::path(home) / "Library/Application Support/K2XMac"
@@ -97,42 +89,6 @@ fs::path normalize_update_dir(const std::string& raw) {
     return p;
 }
 
-// Search build/ sibling directories (e.g. build/bcus98116), App Support, or bundle paths.
-fs::path find_title_build_dir(const std::string& title_id) {
-    const std::string id_low = to_lower(title_id.empty() ? "bcus98116" : title_id);
-    const fs::path exe = executable_dir();
-    const fs::path support = app_support_dir() / id_low;
-    std::vector<fs::path> roots = {
-        exe.parent_path() / id_low,                             // build/gpu-arm64 -> build/<id>
-        exe.parent_path().parent_path().parent_path().parent_path() / id_low, // build/dist/K2XMac.app/Contents/MacOS -> build/<id>
-        fs::current_path() / "build" / id_low,
-        support,
-        exe / id_low,
-    };
-    for (const auto& r : roots) {
-        std::error_code ec;
-        if (fs::exists(r / "native/libkz_module.dylib", ec) || fs::exists(r / "libkz_module.dylib", ec)) return r;
-    }
-    return support;
-}
-
-fs::path find_module_path(const MacLauncherChoice& c, const fs::path& title_build) {
-    std::error_code ec;
-    if (const char* env = std::getenv("KZ_GAME_MODULE"); env && *env) return fs::path(env);
-    if (!c.module_path.empty() && fs::exists(c.module_path, ec)) return fs::path(c.module_path);
-    const fs::path exe = executable_dir();
-    std::vector<fs::path> candidates = {
-        title_build / "native/libkz_module.dylib",
-        title_build / "libkz_module.dylib",
-        exe / "libkz_module.dylib",
-        exe.parent_path() / "Resources/libkz_module.dylib",
-    };
-    for (const auto& p : candidates) {
-        if (fs::exists(p, ec)) return p;
-    }
-    return title_build / "native/libkz_module.dylib";
-}
-
 void load_config(MacLauncherChoice& c) {
     if (const char* d = std::getenv("KZ_DISC"); d && *d) c.disc_dir = d;
     if (const char* u = std::getenv("KZ_UPDATE"); u && *u) c.update_dir = u;
@@ -159,8 +115,6 @@ void load_config(MacLauncherChoice& c) {
             c.disc_dir = v;
         } else if (k == "update_dir") {
             c.update_dir = v;
-        } else if (k == "module_path") {
-            c.module_path = v;
         }
     }
 }
@@ -173,12 +127,166 @@ void save_config(const MacLauncherChoice& c) {
       << "vsync=" << (c.vsync ? 1 : 0) << "\n"
       << "perf_monitor=" << (c.perf_monitor ? 1 : 0) << "\n"
       << "disc_dir=" << c.disc_dir << "\n"
-      << "update_dir=" << c.update_dir << "\n"
-      << "module_path=" << c.module_path << "\n";
+      << "update_dir=" << c.update_dir << "\n";
+}
+
+NSString* stage_heading(MacBuildStage st) {
+    switch (st) {
+    case MacBuildStage::checking:           return @"Preparing First-Run Setup…";
+    case MacBuildStage::ppu:                return @"Step 1 of 3 — Recompiling PPU Code";
+    case MacBuildStage::spu:                return @"Step 1 of 3 — Recompiling SPU Programs";
+    case MacBuildStage::compile:            return @"Step 1 of 3 — Compiling Native Game Module";
+    case MacBuildStage::link:               return @"Step 1 of 3 — Linking libkz_module.dylib";
+    case MacBuildStage::extract_shaders:    return @"Step 2 of 3 — Extracting Game Shaders";
+    case MacBuildStage::precompile_shaders: return @"Step 3 of 3 — Precompiling Metal Shaders";
+    case MacBuildStage::done:               return @"Build Complete";
+    case MacBuildStage::cancelled:          return @"Cancelling…";
+    default:                                return @"Preparing Killzone 2…";
+    }
 }
 
 } // namespace
 
+// ---- Native modal progress window for first-run compilation & shader precompile ----
+@interface K2XBuildProgressController : NSObject <NSWindowDelegate>
+@property(strong) NSWindow* window;
+@property(strong) NSTextField* headingLabel;
+@property(strong) NSTextField* detailLabel;
+@property(strong) NSTextField* countLabel;
+@property(strong) NSProgressIndicator* progressBar;
+@property(strong) NSButton* cancelButton;
+@property(strong) NSTimer* timer;
+@property(assign) MacBuildState* state;
+@property(assign) std::chrono::steady_clock::time_point started;
+@end
+
+@implementation K2XBuildProgressController
+
+- (BOOL)runModalWithSpec:(const MacBuildSpec&)spec state:(MacBuildState&)state {
+    self.state = &state;
+    self.started = std::chrono::steady_clock::now();
+
+    const CGFloat W = 480, H = 196;
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+        backing:NSBackingStoreBuffered defer:NO];
+    self.window.title = @"K2XMac — First-Run Setup";
+    self.window.releasedWhenClosed = NO;
+    self.window.delegate = self;
+
+    NSView* root = self.window.contentView;
+
+    self.headingLabel = [NSTextField labelWithString:@"Preparing First-Run Setup…"];
+    self.headingLabel.font = [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold];
+    self.headingLabel.frame = NSMakeRect(20, H - 42, W - 40, 22);
+    [root addSubview:self.headingLabel];
+
+    self.detailLabel = [NSTextField labelWithString:@"Checking toolchain…"];
+    self.detailLabel.font = [NSFont systemFontOfSize:12];
+    self.detailLabel.textColor = NSColor.secondaryLabelColor;
+    self.detailLabel.frame = NSMakeRect(20, H - 64, W - 40, 18);
+    [root addSubview:self.detailLabel];
+
+    self.progressBar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, H - 96, W - 40, 20)];
+    self.progressBar.style = NSProgressIndicatorStyleBar;
+    self.progressBar.indeterminate = YES;
+    [self.progressBar startAnimation:nil];
+    [root addSubview:self.progressBar];
+
+    self.countLabel = [NSTextField labelWithString:@"Elapsed: 0:00"];
+    self.countLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    self.countLabel.textColor = NSColor.secondaryLabelColor;
+    self.countLabel.frame = NSMakeRect(20, H - 120, W - 40, 16);
+    [root addSubview:self.countLabel];
+
+    NSString* cacheNote = [NSString stringWithFormat:@"Cached once in ~/Library/Application Support/K2XMac/%s/",
+                           to_lower(spec.title_id.empty() ? "bcus98116" : spec.title_id).c_str()];
+    NSTextField* noteLabel = [NSTextField labelWithString:cacheNote];
+    noteLabel.font = [NSFont systemFontOfSize:10.5];
+    noteLabel.textColor = NSColor.tertiaryLabelColor;
+    noteLabel.frame = NSMakeRect(20, 22, W - 130, 16);
+    [root addSubview:noteLabel];
+
+    self.cancelButton = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(onCancel:)];
+    self.cancelButton.keyEquivalent = @"\033";
+    self.cancelButton.frame = NSMakeRect(W - 108, 14, 88, 30);
+    [root addSubview:self.cancelButton];
+
+    [self.window center];
+
+    MacBuildSpec specCopy = spec;
+    MacBuildState* stPtr = &state;
+    std::thread worker([specCopy, stPtr] {
+        mac_build_run(specCopy, *stPtr);
+    });
+
+    self.timer = [NSTimer timerWithTimeInterval:0.1 target:self selector:@selector(onTick:) userInfo:nil repeats:YES];
+    [[NSRunLoop currentRunLoop] addTimer:self.timer forMode:NSModalPanelRunLoopMode];
+
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp runModalForWindow:self.window];
+
+    [self.timer invalidate];
+    self.timer = nil;
+    if (worker.joinable()) worker.join();
+    self.window.delegate = nil;
+    [self.window orderOut:nil];
+    [self.window close];
+
+    return static_cast<MacBuildStage>(state.stage.load()) == MacBuildStage::done;
+}
+
+- (void)onTick:(NSTimer*)timer {
+    const auto st = static_cast<MacBuildStage>(self.state->stage.load());
+    self.headingLabel.stringValue = stage_heading(st);
+    self.detailLabel.stringValue = [NSString stringWithUTF8String:self.state->get_detail().c_str()];
+
+    const uint32_t done = self.state->done_count.load();
+    const uint32_t total = self.state->total_count.load();
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::steady_clock::now() - self.started).count();
+    const long mins = secs / 60;
+    const long rem = secs % 60;
+
+    if (total > 0) {
+        if (self.progressBar.indeterminate) {
+            [self.progressBar stopAnimation:nil];
+            self.progressBar.indeterminate = NO;
+        }
+        self.progressBar.maxValue = double(total);
+        self.progressBar.doubleValue = double(done);
+        const char* unit = (st == MacBuildStage::compile) ? "files"
+                         : (st == MacBuildStage::extract_shaders) ? "archives"
+                         : "pipelines";
+        self.countLabel.stringValue = [NSString stringWithFormat:@"%u / %u %s  ·  Elapsed %ld:%02ld",
+                                       done, total, unit, mins, rem];
+    } else {
+        if (!self.progressBar.indeterminate) {
+            self.progressBar.indeterminate = YES;
+            [self.progressBar startAnimation:nil];
+        }
+        self.countLabel.stringValue = [NSString stringWithFormat:@"Elapsed %ld:%02ld", mins, rem];
+    }
+
+    if (st == MacBuildStage::done || st == MacBuildStage::failed || st == MacBuildStage::cancelled) {
+        [NSApp stopModal];
+    }
+}
+
+- (void)onCancel:(id)sender {
+    self.cancelButton.enabled = NO;
+    self.headingLabel.stringValue = @"Cancelling…";
+    self.state->request_cancel();
+}
+
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    [self onCancel:sender];
+    return NO;
+}
+
+@end
+
+// ---- Main Launcher Window ----
 @interface K2XLauncherController : NSObject <NSWindowDelegate, NSTextFieldDelegate>
 @property(strong) NSWindow* window;
 @property(strong) NSPopUpButton* resolutionPopup;
@@ -189,6 +297,8 @@ void save_config(const MacLauncherChoice& c) {
 @property(strong) NSTextField* discStatus;
 @property(strong) NSTextField* updateField;
 @property(strong) NSTextField* updateStatus;
+@property(strong) NSButton* launchBtn;
+@property(strong) NSButton* rebuildBtn;
 @property(assign) MacLauncherChoice* choice;
 @end
 
@@ -330,22 +440,74 @@ void save_config(const MacLauncherChoice& c) {
     [gc addSubview:self.updateStatus];
 
     // ---- Bottom buttons ----
+    self.rebuildBtn = [NSButton buttonWithTitle:@"Rebuild Cache…" target:self action:@selector(onRebuild:)];
+    self.rebuildBtn.frame = NSMakeRect(20, 18, 134, 32);
+    [root addSubview:self.rebuildBtn];
+
     NSButton* exitBtn = [NSButton buttonWithTitle:@"Exit" target:self action:@selector(onExit:)];
-    exitBtn.keyEquivalent = @"\033"; // Escape
-    exitBtn.frame = NSMakeRect(W - 216, 18, 92, 32);
+    exitBtn.keyEquivalent = @"\033";
+    exitBtn.frame = NSMakeRect(W - 246, 18, 92, 32);
     [root addSubview:exitBtn];
 
-    NSButton* launchBtn = [NSButton buttonWithTitle:@"Launch" target:self action:@selector(onLaunch:)];
-    launchBtn.keyEquivalent = @"\r"; // Return
-    launchBtn.bezelStyle = NSBezelStyleRounded;
+    self.launchBtn = [NSButton buttonWithTitle:@"Launch" target:self action:@selector(onLaunch:)];
+    self.launchBtn.keyEquivalent = @"\r";
+    self.launchBtn.bezelStyle = NSBezelStyleRounded;
     if (@available(macOS 11.0, *)) {
-        launchBtn.hasDestructiveAction = NO;
+        self.launchBtn.hasDestructiveAction = NO;
     }
-    launchBtn.frame = NSMakeRect(W - 116, 18, 96, 32);
-    [root addSubview:launchBtn];
+    self.launchBtn.frame = NSMakeRect(W - 146, 18, 126, 32);
+    [root addSubview:self.launchBtn];
 
     [self refreshStatus];
     [self.window center];
+}
+
+- (BOOL)makeBuildSpec:(MacBuildSpec&)spec showErrors:(BOOL)showErrors {
+    std::error_code ec;
+    const fs::path disc = normalize_disc_dir(self.discField.stringValue.UTF8String);
+    const fs::path upd = normalize_update_dir(self.updateField.stringValue.UTF8String);
+
+    if (disc.empty() || !fs::exists(disc / "PS3_GAME/PARAM.SFO", ec)) {
+        if (showErrors) {
+            [self showAlert:@"Game Disc Folder Required"
+                    message:@"Please select a valid Killzone 2 disc folder containing PS3_GAME/PARAM.SFO."];
+        }
+        return NO;
+    }
+
+    fs::path eboot;
+    std::string app_ver;
+    if (!upd.empty()) {
+        eboot = upd / "USRDIR/EBOOT.elf";
+        if (!fs::exists(eboot, ec)) {
+            if (showErrors) {
+                [self showAlert:@"Update EBOOT.elf Not Found"
+                        message:[NSString stringWithFormat:@"Could not find decrypted EBOOT.elf at:\n%s", eboot.c_str()]];
+            }
+            return NO;
+        }
+        app_ver = sfo_lookup(upd / "PARAM.SFO", "APP_VER");
+    } else {
+        eboot = disc / "PS3_GAME/USRDIR/EBOOT.elf";
+        if (!fs::exists(eboot, ec)) {
+            if (showErrors) {
+                [self showAlert:@"Disc EBOOT.elf Not Found"
+                        message:[NSString stringWithFormat:@"Could not find decrypted EBOOT.elf at:\n%s", eboot.c_str()]];
+            }
+            return NO;
+        }
+    }
+
+    const std::string title_id = sfo_lookup(disc / "PS3_GAME/PARAM.SFO", "TITLE_ID");
+    const std::string id_low = to_lower(title_id.empty() ? "bcus98116" : title_id);
+
+    spec.disc_dir = disc.string();
+    spec.update_dir = upd.string();
+    spec.eboot_path = eboot.string();
+    spec.title_id = title_id.empty() ? "BCUS98116" : title_id;
+    spec.app_ver = app_ver;
+    spec.output_root = (app_support_dir() / id_low).string();
+    return YES;
 }
 
 - (void)refreshStatus {
@@ -382,6 +544,16 @@ void save_config(const MacLauncherChoice& c) {
     } else {
         self.updateStatus.stringValue = @"USRDIR/EBOOT.elf not found in selected update folder";
         self.updateStatus.textColor = NSColor.systemRedColor;
+    }
+
+    MacBuildSpec spec;
+    if ([self makeBuildSpec:spec showErrors:NO] && !std::getenv("KZ_GAME_MODULE")) {
+        const bool needed = mac_build_needed(spec);
+        self.launchBtn.title = needed ? @"Build & Launch" : @"Launch";
+        self.rebuildBtn.enabled = !needed;
+    } else {
+        self.launchBtn.title = @"Launch";
+        self.rebuildBtn.enabled = NO;
     }
 }
 
@@ -427,6 +599,48 @@ void save_config(const MacLauncherChoice& c) {
     [alert runModal];
 }
 
+- (BOOL)runFirstRunBuild:(MacBuildSpec&)spec {
+    MacBuildState state;
+    K2XBuildProgressController* prog = [K2XBuildProgressController new];
+    const BOOL ok = [prog runModalWithSpec:spec state:state];
+    if (ok) return YES;
+    if (static_cast<MacBuildStage>(state.stage.load()) == MacBuildStage::cancelled) return NO;
+
+    NSAlert* alert = [NSAlert new];
+    alert.alertStyle = NSAlertStyleCritical;
+    alert.messageText = state.missing_clt.load() ? @"Command Line Tools Required" : @"First-Run Build Failed";
+    alert.informativeText = [NSString stringWithUTF8String:state.get_error().c_str()];
+    if (state.missing_clt.load()) {
+        [alert addButtonWithTitle:@"Install Command Line Tools"];
+        [alert addButtonWithTitle:@"Cancel"];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            NSTask* task = [NSTask new];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcode-select"];
+            task.arguments = @[@"--install"];
+            [task launchAndReturnError:nil];
+        }
+    } else {
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+    }
+    return NO;
+}
+
+- (void)onRebuild:(id)sender {
+    MacBuildSpec spec;
+    if (![self makeBuildSpec:spec showErrors:YES]) return;
+    NSAlert* confirm = [NSAlert new];
+    confirm.alertStyle = NSAlertStyleInformational;
+    confirm.messageText = @"Rebuild Native Game Module & Metal Shaders?";
+    confirm.informativeText = @"This will recompile libkz_module.dylib and rebuild the Metal shader cache in ~/Library/Application Support/K2XMac/. Your saves and settings will not be touched.";
+    [confirm addButtonWithTitle:@"Rebuild"];
+    [confirm addButtonWithTitle:@"Cancel"];
+    if ([confirm runModal] != NSAlertFirstButtonReturn) return;
+    spec.force_rebuild = true;
+    [self runFirstRunBuild:spec];
+    [self refreshStatus];
+}
+
 - (void)onLaunch:(id)sender {
     static const int heights[] = { 720, 1080, 1440, 2160 };
     static const int fps_vals[] = { 30, 60, 120, -1 };
@@ -438,92 +652,50 @@ void save_config(const MacLauncherChoice& c) {
     self.choice->vsync = (self.vsyncCheck.state == NSControlStateValueOn);
     self.choice->perf_monitor = (self.perfCheck.state == NSControlStateValueOn);
 
-    const fs::path disc = normalize_disc_dir(self.discField.stringValue.UTF8String);
-    const fs::path upd = normalize_update_dir(self.updateField.stringValue.UTF8String);
+    MacBuildSpec spec;
+    if (![self makeBuildSpec:spec showErrors:YES]) return;
 
-    std::error_code ec;
-    if (disc.empty() || !fs::exists(disc / "PS3_GAME/PARAM.SFO", ec)) {
-        [self showAlert:@"Game Disc Folder Required"
-                message:@"Please select a valid Killzone 2 disc folder containing PS3_GAME/PARAM.SFO."];
-        return;
-    }
+    self.choice->disc_dir = spec.disc_dir;
+    self.choice->update_dir = spec.update_dir;
+    self.choice->eboot_path = spec.eboot_path;
+    save_config(*self.choice);
 
-    fs::path eboot;
-    if (!upd.empty()) {
-        eboot = upd / "USRDIR/EBOOT.elf";
-        if (!fs::exists(eboot, ec)) {
-            [self showAlert:@"Update EBOOT.elf Not Found"
-                    message:[NSString stringWithFormat:@"Could not find decrypted EBOOT.elf at:\n%s", eboot.c_str()]];
-            return;
-        }
+    const char* env_mod = std::getenv("KZ_GAME_MODULE");
+    if (env_mod && *env_mod) {
+        self.choice->module_path = env_mod;
     } else {
-        eboot = disc / "PS3_GAME/USRDIR/EBOOT.elf";
-        if (!fs::exists(eboot, ec)) {
-            [self showAlert:@"Disc EBOOT.elf Not Found"
-                    message:[NSString stringWithFormat:@"Could not find decrypted EBOOT.elf at:\n%s", eboot.c_str()]];
-            return;
+        if (mac_build_needed(spec)) {
+            if (![self runFirstRunBuild:spec]) {
+                [self refreshStatus];
+                return;
+            }
         }
+        self.choice->module_path = (fs::path(spec.output_root) / "libkz_module.dylib").string();
     }
 
-    const std::string title_id = sfo_lookup(disc / "PS3_GAME/PARAM.SFO", "TITLE_ID");
-    const fs::path title_build = find_title_build_dir(title_id);
-    fs::path module = find_module_path(*self.choice, title_build);
-    if (!fs::exists(module, ec)) {
-        NSAlert* alert = [NSAlert new];
-        alert.alertStyle = NSAlertStyleWarning;
-        alert.messageText = @"Recompiled Game Module Not Found";
-        alert.informativeText = [NSString stringWithFormat:@"Could not find libkz_module.dylib automatically.\n\nLocate your compiled libkz_module.dylib to continue, or build it from your copy of Killzone 2 (see docs/MACOS.md)."];
-        [alert addButtonWithTitle:@"Locate libkz_module.dylib…"];
-        [alert addButtonWithTitle:@"Cancel"];
-        if ([alert runModal] != NSAlertFirstButtonReturn) return;
-        NSOpenPanel* panel = [NSOpenPanel openPanel];
-        panel.title = @"Locate libkz_module.dylib";
-        panel.canChooseFiles = YES;
-        panel.canChooseDirectories = NO;
-        panel.allowsMultipleSelection = NO;
-        if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
-        module = fs::path(panel.URL.path.UTF8String);
-        if (!fs::exists(module, ec)) return;
-    }
-
-    const fs::path module_root = module.parent_path().filename() == "native"
-        ? module.parent_path().parent_path()
-        : title_build;
-
-    self.choice->disc_dir = disc.string();
-    self.choice->update_dir = upd.string();
-    self.choice->eboot_path = eboot.string();
-    self.choice->module_path = module.string();
+    const fs::path out_root(spec.output_root);
+    std::error_code ec;
 
     if (const char* u = std::getenv("KZ_USER"); u && *u) {
         self.choice->user_dir = u;
-    } else if (fs::exists(module_root / "window-user", ec)) {
-        self.choice->user_dir = (module_root / "window-user").string();
-    } else if (fs::exists(title_build / "window-user", ec)) {
-        self.choice->user_dir = (title_build / "window-user").string();
     } else {
-        self.choice->user_dir = (app_support_dir() / to_lower(title_id.empty() ? "bcus98116" : title_id) / "user").string();
+        self.choice->user_dir = (out_root / "user").string();
+        fs::create_directories(self.choice->user_dir, ec);
     }
 
     if (const char* gc = std::getenv("KZ_GPU_CACHE"); gc && *gc) {
         self.choice->gpu_cache_dir = gc;
-    } else if (fs::exists(module_root / "gpu-cache", ec)) {
-        self.choice->gpu_cache_dir = (module_root / "gpu-cache").string();
-    } else if (fs::exists(title_build / "gpu-cache", ec)) {
-        self.choice->gpu_cache_dir = (title_build / "gpu-cache").string();
     } else {
-        self.choice->gpu_cache_dir = (app_support_dir() / to_lower(title_id.empty() ? "bcus98116" : title_id) / "gpu-cache").string();
+        self.choice->gpu_cache_dir = (out_root / "gpu-cache").string();
+        fs::create_directories(self.choice->gpu_cache_dir, ec);
     }
 
     if (const char* pr = std::getenv("KZ_PROGRAMS"); pr && *pr) {
         self.choice->programs_path = pr;
-    } else if (fs::exists(module_root / "shaders/programs.bin", ec)) {
-        self.choice->programs_path = (module_root / "shaders/programs.bin").string();
-    } else if (fs::exists(title_build / "shaders/programs.bin", ec)) {
-        self.choice->programs_path = (title_build / "shaders/programs.bin").string();
+    } else if (fs::exists(out_root / "shaders/programs.bin", ec)) {
+        self.choice->programs_path = (out_root / "shaders/programs.bin").string();
     }
 
-    save_config(*self.choice);
     self.choice->launch = true;
     [self.window orderOut:nil];
     [NSApp stopModalWithCode:NSModalResponseOK];

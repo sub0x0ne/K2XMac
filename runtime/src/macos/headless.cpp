@@ -11,13 +11,16 @@
 #endif
 #include "window.h"
 #include "launcher.h"
+#include "game_builder.h"
 #endif
+#include <chrono>
 #include <cstdlib>
 #include <charconv>
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -59,6 +62,47 @@ int main(int argc, char** argv) {
             }
         });
         std::fprintf(stderr, "prepare-shaders: finished %d pipelines\n", total);
+        return 0;
+    }
+    if (argc >= 4 && argc <= 5 && std::string_view(argv[1]) == "--build-game") {
+        // CLI entry point for testing/automating the first-run builder:
+        //   K2XMac --build-game <disc_dir> <out_dir> [update_dir]
+        MacBuildSpec spec;
+        spec.disc_dir = argv[2];
+        spec.output_root = argv[3];
+        if (argc == 5 && argv[4][0]) {
+            spec.update_dir = argv[4];
+            spec.eboot_path = (std::filesystem::path(spec.update_dir) / "USRDIR/EBOOT.elf").string();
+            spec.app_ver = "01.29";
+        } else {
+            spec.eboot_path = (std::filesystem::path(spec.disc_dir) / "PS3_GAME/USRDIR/EBOOT.elf").string();
+        }
+        spec.title_id = "BCUS98116";
+        MacBuildState st;
+        std::atomic<bool> finished{ false };
+        std::thread mon([&] {
+            int last_s = -1;
+            uint32_t last_d = ~0u;
+            while (!finished.load()) {
+                int s = st.stage.load();
+                uint32_t d = st.done_count.load(), t = st.total_count.load();
+                if (s != last_s || (t > 0 && d != last_d && (d == t || d - last_d >= 50 || last_d == ~0u))) {
+                    last_s = s; last_d = d;
+                    if (t > 0) std::fprintf(stderr, "build-game [stage %d]: %s (%u / %u)\n", s, st.get_detail().c_str(), d, t);
+                    else std::fprintf(stderr, "build-game [stage %d]: %s\n", s, st.get_detail().c_str());
+                    std::fflush(stderr);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            }
+        });
+        const bool ok = mac_build_run(spec, st);
+        finished.store(true);
+        mon.join();
+        if (!ok) {
+            std::fprintf(stderr, "build-game failed: %s\n", st.get_error().c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "build-game: complete in %s\n", spec.output_root.c_str());
         return 0;
     }
 #endif
