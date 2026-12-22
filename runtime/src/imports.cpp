@@ -4,13 +4,19 @@
 #include "spu.h"
 #include "gcm.h"
 #include "services.h"
+#ifdef __APPLE__
+#include "macos/address_wait.h"
+#include <ctime>
+#else
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
@@ -19,7 +25,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
 #pragma comment(lib, "synchronization.lib")
+#endif
 
 using Clock = std::chrono::steady_clock;
 
@@ -41,26 +49,41 @@ static u32 lw_lock(u32 a, u32 me, u64 usec) {
         st32(P(a + 12), ld32(P(a + 12)) + 1); return OK;
     }
     const u64 end = kz_guest_us() + usec; // the game's clock, as in wait_for
+#ifdef _WIN32
     auto wait = lw_word(a, 4);
+#endif
     for (int spin = 0;; spin++) {
         u32 cur = LW_FREE;
         if (own.compare_exchange_strong(cur, raw)) { st32(P(a + 12), 1); return OK; }
         if (cur == bs(LW_DEAD)) return EINVAL_;
         if (!ld32(P(a + 8))) { static std::mutex lm; static std::map<u32, int> seen; std::lock_guard lg(lm); if (!seen[a]++) kz_log("lwmutex %08X was never created: lock refused (owner word %08X, lr %08X)", a, bs(cur), (u32)thread_self()->ctx.lr); return ESRCH_; } // never created: lv2 finds no sleep queue and fails. libmixer locks eight such mutexes (0x7A1D68) and ignores the error
         if (spin < 200) { _mm_pause(); continue; }
+#ifdef __APPLE__
+        const auto now = kz_guest_us();
+        if (usec && now >= end) return ETIMEDOUT_;
+        kz::darwin::wait_word(P(a), own, cur, usec ? std::min<u64>(end - now, 1000000) : 0);
+#else
         DWORD ms = INFINITE;
         if (usec) {
             const u64 now = kz_guest_us(); if (now >= end) return ETIMEDOUT_;
             ms = (DWORD)std::max<u64>((end - now) / 1000, 1);
         }
         wait.fetch_add(1); WaitOnAddress(P(a), &cur, 4, ms); wait.fetch_sub(1);
+#endif
     }
 }
 static u32 lw_unlock(u32 a, u32 me) {
     auto own = lw_word(a, 0);
     if (own.load() != bs(me)) return EPERM_;
     u32 n = ld32(P(a + 12)) - 1; st32(P(a + 12), n);
+#ifdef __APPLE__
+    if (!n) {
+        own.store(LW_FREE);
+        kz::darwin::wake(P(a));
+    }
+#else
     if (!n) { own.store(LW_FREE); if (lw_word(a, 4).load()) WakeByAddressSingle(P(a)); }
+#endif
     return OK;
 }
 static void sys_lwmutex_create(PPUContext& ctx, u8*) {
@@ -225,7 +248,12 @@ static void sys_time_get_system_time(PPUContext& ctx, u8*) {
     ctx.r[3] = kz_guest_us();
 }
 static void sys_process_exit(PPUContext& ctx, u8*) {
-    kz_log("guest process exit, status %d", (s32)A32(0)); fflush(nullptr); TerminateProcess(GetCurrentProcess(), A32(0) ? 4 : 0);
+    kz_log("guest process exit, status %d", (s32)A32(0)); fflush(nullptr);
+#ifdef __APPLE__
+    std::_Exit(A32(0) ? 4 : 0);
+#else
+    TerminateProcess(GetCurrentProcess(), A32(0) ? 4 : 0);
+#endif
 }
 
 // ---- cellSync mutex: a ticket lock {u16 now serving, u16 next ticket}, also taken by SPU code through the same word
@@ -235,7 +263,7 @@ static void cellSyncMutexLock(PPUContext& ctx, u8*) {
     auto w = lw_word(a, 0); u32 cur = w.load(), next;
     do { u32 v = bs(cur); next = bs((v & 0xFFFF0000) | ((v + 1) & 0xFFFF)); } while (!guest_cas32(a, cur, next)); // SPU code may hold a reservation on the line
     u32 ticket = bs(cur) & 0xFFFF;
-    for (int i = 0; bs(w.load()) >> 16 != ticket; i++) { if (i < 1000) _mm_pause(); else SwitchToThread(); }
+    for (int i = 0; bs(w.load()) >> 16 != ticket; i++) { if (i < 1000) _mm_pause(); else std::this_thread::yield(); }
     RET(OK);
 }
 static void cellSyncMutexTryLock(PPUContext& ctx, u8*) {
@@ -283,12 +311,21 @@ bool syscall_dispatch(PPUContext& ctx, u8* base, u32 n) {
     case 1: return ret(1);                                                    // process_getpid
     case 22: sys_process_exit(ctx, base); return true;
     case 41: thread_exit(A(0));
-    case 43: SwitchToThread(); return ret(OK);
+    case 43: std::this_thread::yield(); return ret(OK);
     case 49: { GuestThread* t = thread_self(); st32(P(A(0)), t->stack); st32(P(A(0) + 4), t->stack_size); return ret(OK); } // ppu_thread_get_stack_information
+#ifdef __APPLE__
+    case 44: {
+        GuestThread* t = thread_find(A(0));
+        const u32 result = thread_join(t);
+        if (!result && A32(1)) st64(P(A(1)), t->exit_code);
+        return ret(result); }
+    case 45: return ret(thread_detach(thread_find(A(0))));
+#else
     case 44: { // ppu_thread_join(id, status*)
         GuestThread* t = thread_find(A(0)); if (!t) return ret(ESRCH_); if (!t->joinable) return ret(EINVAL_); if (t == thread_self()) return ret(EDEADLK_);
         WaitForSingleObject(t->handle, INFINITE); t->joinable = false; if (A32(1)) st64(P(A(1)), t->exit_code); return ret(OK); }
     case 45: { GuestThread* t = thread_find(A(0)); if (!t) return ret(ESRCH_); t->joinable = false; return ret(OK); }
+#endif
     case 47: { GuestThread* t = thread_find(A(0)); if (!t) return ret(ESRCH_); t->prio = (s32)A32(1); return ret(OK); } // recorded only: host scheduling is left to Windows
     case 48: { GuestThread* t = thread_find(A(0)); if (!t) return ret(ESRCH_); st32(P(A(1)), (u32)t->prio); return ret(OK); }
     case 82: { auto f = std::make_shared<EvFlag>(); f->bits = A(2); st32(P(A(0)), obj_add(f)); return ret(OK); } // event_flag_create(id*, attr*, init)
@@ -381,7 +418,18 @@ bool syscall_dispatch(PPUContext& ctx, u8* base, u32 n) {
     case 141: game_sleep(ctx); return ret(OK);
     case 142: std::this_thread::sleep_for(std::chrono::seconds(A32(0))); return ret(OK);
     case 144: { // time_get_timezone(minutes east of UTC*, summer time minutes*)
+#ifdef __APPLE__
+        const auto now = std::time(nullptr);
+        std::tm local{};
+        if (!localtime_r(&now, &local)) return ret(EINVAL_);
+        const auto offset = local.tm_gmtoff;
+        local.tm_isdst = 0;
+        const auto standard = std::mktime(&local);
+        const auto dst = standard == -1 ? 0 : standard - now;
+        st32(P(A(0)), u32((offset - dst) / 60)); st32(P(A(1)), u32(dst / 60)); return ret(OK); }
+#else
         TIME_ZONE_INFORMATION z; DWORD k = GetTimeZoneInformation(&z); st32(P(A(0)), (u32)-z.Bias); st32(P(A(1)), k == TIME_ZONE_ID_DAYLIGHT ? (u32)-z.DaylightBias : 0); return ret(OK); }
+#endif
     case 145: { // time_get_current_time(sec*, nsec*)
         auto t = std::chrono::system_clock::now().time_since_epoch(); u64 ns = (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(t).count();
         st64(P(A(0)), ns / 1000000000); st64(P(A(1)), ns % 1000000000); return ret(OK); }
@@ -395,10 +443,16 @@ bool syscall_dispatch(PPUContext& ctx, u8* base, u32 n) {
         u32 sz = A32(1); if (sz < 0x100000) return ret(ENOMEM_); sz &= ~0xFFFFFu; if (!mem_charge(sz)) return ret(ENOMEM_); auto c = std::make_shared<Container>(); c->size = sz; st32(P(A(0)), obj_add(c)); return ret(OK); }
     case 342: return ret(obj_del<Container>(A32(0)));
     case 351: { // memory_get_page_attribute(address, {u64 attribute, u64 access, u32 page size, u32 pad}*)
+#ifdef __APPLE__
+        if (!mem_readable(A32(0))) return ret(EINVAL_);
+#else
         MEMORY_BASIC_INFORMATION m; if (!VirtualQuery(P(A(0)), &m, sizeof m) || m.State != MEM_COMMIT) return ret(EINVAL_);
+#endif
         u32 o = A32(1); st64(P(o), 0x40000); st64(P(o + 8), 0xF); st32(P(o + 16), 0x10000); st32(P(o + 20), 0); return ret(OK); } // read/write, open to PPU and SPU
     case 402: if (A32(3)) st32(P(A(3)), 0); return ret(OK);                   // tty_read: no console input
+#ifndef KZ_HEADLESS
     case 872: return ret(system_psid(A32(0)));                               // ss_get_open_psid
+#endif
     case 403: { // tty_write(channel, buffer, length, written*)
         fwrite(P(A(1)), 1, A32(2), stdout); fflush(stdout); if (A32(3)) st32(P(A(3)), A32(2)); return ret(OK); }
     }

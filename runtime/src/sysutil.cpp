@@ -3,13 +3,18 @@
 // Statuses the engine handles (0x62D20, 0xB28678): 0x101 quit, 0x131/0x132 system menu opened/closed, 0x503..0x507 keyboard, 0x801/0x802 network dialog.
 #include "services.h"
 #include "sysutil.h"
+#ifndef KZ_HEADLESS
 #include "dialogs.h"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#endif
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <ctime>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -23,13 +28,14 @@ u32 svc_alloc(u32 n, u32 align) {
     if (e > c) mem_commit(c, e - c); top = a + n; return a;
 }
 
+#ifndef KZ_HEADLESS
 // ---- console id. The game mixes it into data for its online services; here it is a random number that never leaves the PC.
 u32 system_psid(u32 out) {
     static std::mutex m; std::lock_guard g(m); std::vector<u8> d; auto p = fs_user_root() / "dev_hdd0/openpsid.bin";
     if (!read_file(p, d) || d.size() != 16) { d.resize(16); BCryptGenRandom(nullptr, d.data(), 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG); if (!replace_file(p, d.data(), 16)) kz_log("cannot write openpsid.bin"); }
     memcpy(P(out), d.data(), 16); return OK;
 }
-
+#endif
 // ---- events
 struct Pending { u64 status, param; };
 static std::mutex lock; static struct { u32 fn, arg; } callbacks[4]; static std::deque<Pending> queue;
@@ -37,11 +43,15 @@ void sysutil_event(u64 status, u64 param) { std::lock_guard g(lock); queue.push_
 bool sysutil_request_exit() { static std::atomic<bool> asked; if (asked.exchange(true)) return false; kz_log("quit requested"); sysutil_event(0x0101, 0); return true; }
 void sysutil_menu(bool open) { sysutil_event(open ? 0x0131 : 0x0132, 0); }
 
+#ifndef KZ_HEADLESS
 static BOOL WINAPI on_console(DWORD) { // Ctrl+C or closing the console: ask the engine first, end the process if it was already asked
     if (!sysutil_request_exit()) return FALSE; Sleep(5000); return TRUE;
 }
+#endif
 HLE(cellSysutilRegisterCallback) { // (slot, function, argument)
+#ifndef KZ_HEADLESS
     static std::once_flag once; std::call_once(once, [] { SetConsoleCtrlHandler(on_console, TRUE); });
+#endif
     if (A32(0) > 3) RET(0x8002B102); std::lock_guard g(lock); callbacks[A32(0)] = { A32(1), A32(2) }; RET(OK);
 }
 HLE(cellSysutilUnregisterCallback) { if (A32(0) > 3) RET(0x8002B102); std::lock_guard g(lock); callbacks[A32(0)] = {}; RET(OK); }
@@ -67,13 +77,26 @@ HLE(cellOskDialogLoadAsync) { // (container, {panel flags, first panel, f32 x, y
     u32 q = A32(2); if (!A32(1) || !q) RET(0x8002B103); std::lock_guard g(osk_lock); if (osk_open) RET(0x8002B101);
     size_t lim = ld32(P(q + 8)); if (!lim || lim > 512) RET(0x8002B105); auto wide = [](const std::u16string& s) { return std::wstring(s.begin(), s.end()); };
     std::wstring msg = wide(guest_text(ld32(P(q)), 256)), init = wide(guest_text(ld32(P(q + 4)), lim)); osk_open = true; osk_done = false; osk_limit = lim; sysutil_event(0x0502, 0);
+#ifdef KZ_HEADLESS
+    // A headless process cannot collect text. Deliver a cancellation, not an
+    // invented user response, through the ordinary sysutil event sequence.
+    osk_text.clear(); osk_result = 1; osk_done = true;
+    sysutil_event(0x0503, 0); RET(OK);
+#else
     std::thread([msg, init, lim] {
         std::wstring t = init; TextResult r = dialog_text(msg.c_str(), t, lim);
         { std::lock_guard g(osk_lock); osk_text = r == TextResult::ok ? std::u16string(t.begin(), t.end()) : u""; osk_result = r == TextResult::ok ? (t.empty() ? 3 : 0) : r == TextResult::cancelled ? 1 : 2; osk_done = true; }
         sysutil_event(0x0503, 0);
-    }).detach(); RET(OK);
+     }).detach(); RET(OK);
+#endif
 }
-HLE(cellOskDialogAbort) { { std::lock_guard g(osk_lock); if (!osk_open) RET(0x8002B102); } dialog_text_abort(); RET(OK); }
+HLE(cellOskDialogAbort) {
+    { std::lock_guard g(osk_lock); if (!osk_open) RET(0x8002B102); }
+#ifndef KZ_HEADLESS
+    dialog_text_abort();
+#endif
+    RET(OK);
+}
 HLE(cellOskDialogUnloadAsync) { // ({s32 result: 0 entered, 1 cancelled, 2 aborted, 3 empty; s32 buffer size in characters; u16* buffer}*)
     std::lock_guard g(osk_lock); if (!osk_open) RET(0x8002B102); if (!osk_done) RET(0x8002B101); u32 o = A32(0);
     if (o) { u32 cap = ld32(P(o + 4)), b = ld32(P(o + 8)); st32(P(o), osk_result); size_t n = std::min<size_t>(osk_text.size(), cap); if (b) { for (size_t i = 0; i < n; i++) st16(P(b + (u32)i * 2), osk_text[i]); if (n < osk_limit) st16(P(b + (u32)n * 2), 0); } }
@@ -115,15 +138,46 @@ HLE(_sys_heap_delete_heap) { std::lock_guard g(heap_lock); auto i = heaps.find(A
 
 // ---- cellRtc. Imported, but no code in this executable calls it. Ticks are microseconds since 0001-01-01 UTC.
 static constexpr u64 RTC_1601 = 504911232000000ull * 100; // microseconds from year 1 to the Windows epoch
+#ifdef KZ_HEADLESS
+constexpr u64 unix_epoch_us = 62135596800000000ull;
+static u64 rtc_now() {
+    using namespace std::chrono;
+    return unix_epoch_us + duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
+}
+static bool local_clock(u64 tick, std::tm& t) {
+    const time_t seconds = time_t(tick / 1000000) - time_t(unix_epoch_us / 1000000);
+    return localtime_r(&seconds, &t) != nullptr && t.tm_year >= -1899 && t.tm_year <= 8099;
+}
+HLE(cellRtcGetCurrentClockLocalTime) {
+    const u32 o = A32(0); if (!o) RET(0x80010601);
+    const auto tick = rtc_now(); std::tm t{};
+    if (!local_clock(tick, t)) RET(0x80010602);
+    const int fields[] = {t.tm_year+1900, t.tm_mon+1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec};
+    for (unsigned i=0; i<6; ++i) st16(P(o+2*i), u16(fields[i]));
+    st32(P(o+12), tick % 1000000); RET(OK);
+}
+HLE(cellRtcFormatRfc2822LocalTime) {
+    if (!A32(0) || !A32(1)) RET(0x80010601);
+    std::tm t{};
+    if (!local_clock(ld64(P(A32(1))), t)) RET(0x80010602);
+    static const char* days[] = {"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};
+    static const char* months[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    const int off = int(t.tm_gmtoff/60);
+    snprintf((char*)P(A32(0)),32,"%s, %02d %s %04d %02d:%02d:%02d %c%02d%02d", days[t.tm_wday], t.tm_mday,
+        months[t.tm_mon], t.tm_year+1900, t.tm_hour, t.tm_min, t.tm_sec, off<0 ? '-' : '+', std::abs(off)/60, std::abs(off)%60);
+    RET(OK);
+}
+#else
 static u64 rtc_now() { FILETIME f; GetSystemTimePreciseAsFileTime(&f); return RTC_1601 + ((u64)f.dwHighDateTime << 32 | f.dwLowDateTime) / 10; }
-HLE(cellRtcGetCurrentTick) { if (!A32(0)) RET(0x80010601); st64(P(A(0)), rtc_now()); RET(OK); }
 HLE(cellRtcGetCurrentClockLocalTime) { SYSTEMTIME t; GetLocalTime(&t); u32 o = A32(0); if (!o) RET(0x80010601); const WORD v[] = { t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond }; for (int i = 0; i < 6; i++) st16(P(o + i * 2), v[i]); st32(P(o + 12), t.wMilliseconds * 1000u); RET(OK); }
-HLE(cellRtcGetWin32FileTime) { if (!A32(0) || !A32(1)) RET(0x80010601); u64 t = ld64(P(A(0))); if (t < RTC_1601) RET(0x80010602); st64(P(A(1)), (t - RTC_1601) * 10); RET(OK); }
 HLE(cellRtcFormatRfc2822LocalTime) { // (text[32], tick*): "Fri, 27 Feb 2009 13:05:09 +0100"
     if (!A32(0) || !A32(1)) RET(0x80010601); u64 t = ld64(P(A(1))); if (t < RTC_1601) RET(0x80010602); u64 w = (t - RTC_1601) * 10; FILETIME u{ (DWORD)w, (DWORD)(w >> 32) }, l; SYSTEMTIME us, s; FileTimeToSystemTime(&u, &us); SystemTimeToTzSpecificLocalTime(nullptr, &us, &s); SystemTimeToFileTime(&s, &l);
     s64 off = ((s64)((u64)l.dwHighDateTime << 32 | l.dwLowDateTime) - (s64)((u64)u.dwHighDateTime << 32 | u.dwLowDateTime)) / 600000000; static const char* d[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" }, *m[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     off = (off + (off < 0 ? -1 : 1)) / 5 * 5; snprintf((char*)P(A(0)), 32, "%s, %02d %s %04d %02d:%02d:%02d %c%02d%02d", d[s.wDayOfWeek], s.wDay, m[s.wMonth - 1], s.wYear, s.wHour, s.wMinute, s.wSecond, off < 0 ? '-' : '+', (int)(std::abs(off) / 60), (int)(std::abs(off) % 60)); RET(OK); // offsets are whole multiples of five minutes; the division evens out the lost milliseconds
 }
+#endif
+HLE(cellRtcGetCurrentTick) { if (!A32(0)) RET(0x80010601); st64(P(A(0)), rtc_now()); RET(OK); }
+HLE(cellRtcGetWin32FileTime) { if (!A32(0) || !A32(1)) RET(0x80010601); u64 t = ld64(P(A(0))); if (t < RTC_1601) RET(0x80010602); st64(P(A(1)), (t - RTC_1601) * 10); RET(OK); }
 HLE(cellRtcGetDayOfWeek) { s32 y = (s32)A32(0), m = (s32)A32(1), d = (s32)A32(2); if (y < 1 || m < 1 || m > 12 || d < 1 || d > 31) RET(0x80010602); static const int k[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 }; if (m < 3) y--; RET((y + y / 4 - y / 100 + y / 400 + k[m - 1] + d) % 7); }
 
 // ---- brightness setting: the game passes 0.8 to 1.2 from its slider (0xA47BA0)
@@ -131,5 +185,7 @@ static std::atomic<float> gamma_value{ 1.0f };
 float video_gamma() { return gamma_value; }
 HLE(cellVideoOutSetGamma) { float g = (float)ctx.f[1].d; if (A32(0) || !(g >= 0.8f && g <= 1.2f)) RET(0x8002B222); gamma_value = g; kz_log("display gamma %.2f", g); RET(OK); }
 
+#ifndef KZ_HEADLESS
 namespace rsx { extern bool (*kz_window_close)(); }             // gpu/vk.cpp
 static const bool close_hook = [] { rsx::kz_window_close = sysutil_request_exit; return true; }();
+#endif

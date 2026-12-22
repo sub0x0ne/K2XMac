@@ -7,6 +7,7 @@ u32 gcm_local(u32 offset);             // video memory offset -> guest address
 u32 gcm_report_ea(u32 dma, u32 offset); // where a GPU report goes
 u64 gcm_time_ns();                     // GPU timestamp clock
 u64 gcm_flips();
+bool movie_video_active();             // codecs.cpp: pre-rendered FMV decoder is actively playing
 void gcm_report();                     // method histogram, for diagnosis
 u32 native_descriptor(PPUFunc* f);     // guest-callable descriptor for a native function
 

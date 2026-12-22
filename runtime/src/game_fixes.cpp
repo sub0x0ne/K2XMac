@@ -1,7 +1,15 @@
 // Faults of the game itself that the console never showed, mended here.
 #include "runtime.h"
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#ifdef KZ_HEADLESS
+#define DECL_ORIG(name) static void name(PPUContext& ctx, u8* base) { static PPUFunc* f = kz_game_orig(#name); if (f) f(ctx, base); else kz_fatal(&ctx, "missing %s", #name); }
+#define DECL_SUB(a) static void sub_##a(PPUContext& ctx, u8* base) { if (PPUFunc* f = kz_game_sub(0x##a)) f(ctx, base); else kz_fatal(&ctx, "missing sub_%s", #a); }
+#else
+#define DECL_ORIG(name) PPU_FUNC(name)
+#define DECL_SUB(a) PPU_FUNC(sub_##a)
+#endif
 
 // ---- animation jobs that work with the skeleton of the figure before (v1.29; The Cruiser's Landing Bay above 30 frames a second, docs/STATUS.md 19 December 2026)
 // The engine sends animation work to the SPUs as command lists (EDGE animation, job wws24, run by the WWS job manager). sub_006C9C70 queues a list's job
@@ -17,7 +25,7 @@
 // bytes), the job that stopped had loaded no skeleton, its list named 300CF080 (0x1890).
 // Here that one input is not kept (r8 = 0, as the engine itself asks for the same kind of input in sub_00528E58), so every animation job loads the
 // skeleton its list names: 6 KB more per job. KZ_ANIM_SKELETON=0: as the engine has it.
-PPU_FUNC(orig_007A84E0); PPU_FUNC(sub_007A84E0);
+DECL_ORIG(orig_007A84E0); PPU_FUNC(sub_007A84E0);
 static const bool skeleton_fix = [] { const char* e = getenv("KZ_ANIM_SKELETON"); return !e || *e != '0'; }();
 static bool plain(u32 a) { return ((a >= 0x10000 && a < 0x01200000) || (a >= 0x20000000 && a < 0x2FFFFF00)) && !(a & 15); } // the image and main memory
 PPU_FUNC(sub_007A84E0) { // (commands, buffer set, buffer, transfer list, its size, 2 = keep for the next job / 1 / 0, tag): "use buffer, filled by a transfer list"
@@ -46,7 +54,7 @@ PPU_FUNC(sub_007A84E0) { // (commands, buffer set, buffer, transfer list, its si
 // The layers: the resource [system+130] and its [+C9C] others at [+CA0]. In each: +18 the life, +1C its variation, +28 the speed; +B0 and +240 24 times
 // {life, speed, size, limit} and their variations; +A4C the size over the life, 7 pieces of {value, slope, end} and the last value; +AAC the colour over
 // the life, 32 times. KZ_FLASH_HOLD=0: as the engine has it.
-PPU_FUNC(orig_004DCD38); PPU_FUNC(sub_004DCD38);
+DECL_ORIG(orig_004DCD38); PPU_FUNC(sub_004DCD38);
 static float guest_f(u32 a) { const u32 v = ld32(g_mem + a); float f; memcpy(&f, &v, 4); return f; }
 static void guest_f(u32 a, float f) { u32 v; memcpy(&v, &f, 4); st32(g_mem + a, v); }
 static void hold_layer(u32 r) {
@@ -74,7 +82,7 @@ PPU_FUNC(sub_004DCD38) { // (particle system): starts it anew
 // comes back over the new mask: sounds are panned around the listener, but only the two front channels are mixed. The library does remember the number of
 // channels that was set (01092C80 +AC). So before a job starts, when none is running, the block is compared with it and set again if a job has undone it.
 // KZ_SURROUND_FIX=0: as the engine has it.
-PPU_FUNC(orig_009BC6C0); PPU_FUNC(sub_009BC6C0); PPU_FUNC(sub_009BA668);
+DECL_ORIG(orig_009BC6C0); PPU_FUNC(sub_009BC6C0); DECL_SUB(009BA668);
 PPU_FUNC(sub_009BC6C0) { // (): hands the prepared mix to the SPUs
     static const bool on = [] { const char* e = getenv("KZ_SURROUND_FIX"); return !e || *e != '0'; }();
     const u32 set = on ? ld32(g_mem + 0x01092C80 + 0xAC) : 0, mask = set == 8 ? 0xFF : set == 6 ? 0xE7 : set == 4 ? 0x66 : set == 2 ? 0x42 : 0;

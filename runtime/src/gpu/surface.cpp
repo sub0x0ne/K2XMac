@@ -116,12 +116,12 @@ Surface* surface_find(u32 ea, u32 size) { for (auto& s : all) if (s->valid && s-
 // to a neighbour as well, which the engine writes every frame. Of those two the bytes of s are kept and compared.
 static void remember(Surface* s) {
     if (++s->rounds % 128 == 0) watch_cool(s->ea, s->size()); // what was written all the time in the menu may be left alone in the game
-    bool hot; s->sum = watch_sum(s->ea, s->size(), true, hot); const u32 a = (s->ea + 4095) & ~4095u, e = (s->ea + s->size()) & ~4095u; s->edges.clear(); if (a >= e) return;
+    bool hot; s->sum = watch_sum(s->ea, s->size(), true, hot); const u32 a = (s->ea + WATCH_PAGE_MASK) & ~WATCH_PAGE_MASK, e = (s->ea + s->size()) & ~WATCH_PAGE_MASK; s->edges.clear(); if (a >= e) return;
     s->inner = watch_sum(a, e - a, false, hot); s->edges.assign(guest(s->ea), guest(s->ea) + (a - s->ea)); s->edges.insert(s->edges.end(), guest(e), guest(e) + (s->ea + s->size() - e));
 }
 static bool unchanged(Surface* s) {
     bool hot; if (watch_sum(s->ea, s->size(), false, hot) == s->sum && !hot) return true;
-    const u32 a = (s->ea + 4095) & ~4095u, e = (s->ea + s->size()) & ~4095u, head = a - s->ea, tail = s->ea + s->size() - e; if (a >= e || s->edges.size() != head + tail || watch_sum(a, e - a, false, hot) != s->inner || hot) return false;
+    const u32 a = (s->ea + WATCH_PAGE_MASK) & ~WATCH_PAGE_MASK, e = (s->ea + s->size()) & ~WATCH_PAGE_MASK, head = a - s->ea, tail = s->ea + s->size() - e; if (a >= e || s->edges.size() != head + tail || watch_sum(a, e - a, false, hot) != s->inner || hot) return false;
     if ((head && watch_is_gpu_owned(s->ea, head)) || (tail && watch_is_gpu_owned(e, tail))) return false;
     return !memcmp(guest(s->ea), s->edges.data(), head) && !memcmp(guest(e), s->edges.data() + head, tail);
 }
@@ -186,7 +186,7 @@ void surface_prepare(Surface* s, bool overwrite) {
 // The pictures for the post effects begin and end inside pages with other things in them, shader programs above all. While the effects run on the GPU nobody reads these pictures in memory, so those
 // two pages stay open: closed, each look at a program beside them brought the whole picture back and held up the thread that asked.
 static bool for_post(const Surface& s) { return post_on_gpu && !post_check && s.ea < 0xC0000000 && s.bpp == 4 && !s.zfmt && ((s.w == 640 && s.h == 360) || (s.w == 320 && s.h == 180)); }
-static void own_pages(const Surface& s) { if (!for_post(s)) return watch_gpu_owned(s.ea, s.size()); const u32 a = (s.ea + 4095) & ~4095u, e = (s.ea + s.size()) & ~4095u; if (a < e) watch_gpu_owned(a, e - a); }
+static void own_pages(const Surface& s) { if (!for_post(s)) return watch_gpu_owned(s.ea, s.size()); const u32 a = (s.ea + WATCH_PAGE_MASK) & ~WATCH_PAGE_MASK, e = (s.ea + s.size()) & ~WATCH_PAGE_MASK; if (a < e) watch_gpu_owned(a, e - a); }
 u32 surface_gap(u32 ea, u32 n) { for (auto& s : all) if (s->owned && for_post(*s) && s->ea > ea && s->ea - ea < n) n = s->ea - ea; return n; }
 void surface_written(Surface* s, const VkRect2D* a, bool stencil_only, u32 channels) {
     s->version++; s->channels |= channels; if (!stencil_only) s->depth_version++; if (!a) { s->dx0 = s->dy0 = 0; s->dx1 = s->dy1 = ~0u; } else if (a->extent.width && a->extent.height) { s->dx0 = std::min(s->dx0, (u32)a->offset.x); s->dy0 = std::min(s->dy0, (u32)a->offset.y); s->dx1 = std::max(s->dx1, a->offset.x + a->extent.width); s->dy1 = std::max(s->dy1, a->offset.y + a->extent.height); }
@@ -216,7 +216,7 @@ static std::function<void()> flush_record(std::vector<Surface*> list) {
         }
         for (Surface* s : list) { remember(s); /* protects the pages against writing, except those written all the time */ s->owned = false; s->pending = 0; if (!s->lost.empty()) { s->lost.clear(); s->valid = false; } }
         // The pages are open again. Where a surface that was not part of this shares one, it must stay closed: its newest texels are still on the GPU.
-        for (auto& o : all) if (o->owned) for (Surface* s : list) if ((o->ea >> 12) <= (u32)(((u64)s->ea + s->size() - 1) >> 12) && (s->ea >> 12) <= (u32)(((u64)o->ea + o->size() - 1) >> 12)) { own_pages(*o); break; }
+        for (auto& o : all) if (o->owned) for (Surface* s : list) if ((o->ea >> WATCH_PAGE_SHIFT) <= (u32)(((u64)s->ea + s->size() - 1) >> WATCH_PAGE_SHIFT) && (s->ea >> WATCH_PAGE_SHIFT) <= (u32)(((u64)o->ea + o->size() - 1) >> WATCH_PAGE_SHIFT)) { own_pages(*o); break; }
         watch_wake(); rb->busy = false; surface_epoch++; timeline("copy done");
     };
 }
@@ -236,12 +236,13 @@ void surfaces_flush(u32 ea, u32 size, const char* why) {
     auto done = flush_record(l); batch_wait(cur->id); done();
 }
 bool surface_holds(u32 ea) { for (auto& s : all) if (s->owned && ea >= s->ea && ea - s->ea < s->size() && (s->swizzled || (ea - s->ea) % s->pitch < s->w * s->ax * s->bpp)) return true; return false; }
-void surfaces_flush_pages(u32 ea, u32 size, const char* why) { u32 a = ea & ~0xFFFu; surfaces_flush(a, (u32)((((u64)ea + size + 4095) & ~0xFFFull) - a), why); }
+void surfaces_flush_pages(u32 ea, u32 size, const char* why) { u32 a = ea & ~WATCH_PAGE_MASK; surfaces_flush(a, (u32)((((u64)ea + size + WATCH_PAGE_MASK) & ~(u64)WATCH_PAGE_MASK) - a), why); }
 void surface_flush_page(u32 ea) {
-    for (auto& s : all) if (s->owned && s->overlaps(ea & ~0xFFFu, 4096)) { s->guest_reads++; static u32 n; if (++n <= 10 || n % 1000 == 0) kz_log("gpu: the guest reads surface %08X at %08X (time %u)", s->ea, ea, n); }
+    const u32 page = ea & ~WATCH_PAGE_MASK;
+    for (auto& s : all) if (s->owned && s->overlaps(page, WATCH_PAGE_SIZE)) { s->guest_reads++; static u32 n; if (++n <= 10 || n % 1000 == 0) kz_log("gpu: the guest reads surface %08X at %08X (time %u)", s->ea, ea, n); }
     // The asking thread sleeps until the copy has arrived; the queue goes on.
-    std::vector<Surface*> l; for (auto& s : all) if (s->owned && !s->pending && s->overlaps(ea & ~0xFFFu, 4096)) l.push_back(s.get());
-    if (!l.empty()) { grow_group(l); bool mixed = false; for (Surface* s : l) mixed |= s->pending != 0; if (mixed) return surfaces_flush(ea & ~0xFFFu, 4096, "guest access"); if (trace) kz_log("trace: guest access at %08X", ea); cur->done.push_back(flush_record(l)); }
+    std::vector<Surface*> l; for (auto& s : all) if (s->owned && !s->pending && s->overlaps(page, WATCH_PAGE_SIZE)) l.push_back(s.get());
+    if (!l.empty()) { grow_group(l); bool mixed = false; for (Surface* s : l) mixed |= s->pending != 0; if (mixed) return surfaces_flush(page, WATCH_PAGE_SIZE, "guest access"); if (trace) kz_log("trace: guest access at %08X", ea); cur->done.push_back(flush_record(l)); }
     for (auto& s : all) if (s->pending == cur->id) { batch_submit(); break; }
 }
 std::function<void()>* surfaces_flush_auto() {

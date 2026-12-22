@@ -13,6 +13,9 @@
 #include <vector>
 #include <cstdio>
 #include "../gcm.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace rsx {
 u32 guest_tick = 1, texture_epoch = 1; u64 stat_texture_hashes, stat_texture_uploads, stat_texture_bytes;
@@ -59,9 +62,23 @@ void conv_report(u64 frames) {
 // ---- layouts
 static void swap_row(u8* dst, const u8* src, size_t n, u32 unit) {
     size_t i = 0;
-    if (unit == 4) { const __m256i m = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12); for (; i + 32 <= n; i += 32) _mm256_storeu_si256((__m256i*)(dst + i), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + i)), m)); for (; i < n; i += 4) { u32 v; memcpy(&v, src + i, 4); v = __builtin_bswap32(v); memcpy(dst + i, &v, 4); } }
-    else if (unit == 2) { const __m256i m = _mm256_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14); for (; i + 32 <= n; i += 32) _mm256_storeu_si256((__m256i*)(dst + i), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + i)), m)); for (; i < n; i += 2) { u16 v; memcpy(&v, src + i, 2); v = __builtin_bswap16(v); memcpy(dst + i, &v, 2); } }
-    else memcpy(dst, src, n);
+    if (unit == 4) {
+#if defined(__aarch64__)
+        for (; i + 16 <= n; i += 16) vst1q_u8(dst + i, vrev32q_u8(vld1q_u8(src + i)));
+#else
+        const __m256i m = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+        for (; i + 32 <= n; i += 32) _mm256_storeu_si256((__m256i*)(dst + i), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + i)), m));
+#endif
+        for (; i < n; i += 4) { u32 v; memcpy(&v, src + i, 4); v = __builtin_bswap32(v); memcpy(dst + i, &v, 4); }
+    } else if (unit == 2) {
+#if defined(__aarch64__)
+        for (; i + 16 <= n; i += 16) vst1q_u8(dst + i, vrev16q_u8(vld1q_u8(src + i)));
+#else
+        const __m256i m = _mm256_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+        for (; i + 32 <= n; i += 32) _mm256_storeu_si256((__m256i*)(dst + i), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + i)), m));
+#endif
+        for (; i < n; i += 2) { u16 v; memcpy(&v, src + i, 2); v = __builtin_bswap16(v); memcpy(dst + i, &v, 2); }
+    } else memcpy(dst, src, n);
 }
 // Swizzled order interleaves the coordinate bits, x lowest; a coordinate that runs out of bits leaves the rest to the others.
 struct Morton {
@@ -84,8 +101,14 @@ void copy_texels(u8* host, u32 hp, u8* g, u32 pitch, u32 w, u32 h, u32 bpp, u32 
 // dst is upload memory, which is quick to write and very slow to read: everything that takes more than one step happens in a buffer of its own.
 // 32-bit texels whose channels are put in another order (TexDesc::order) and their bytes are turned around in one go.
 static void order_row(u8* dst, const u8* src, u32 texels, u32 order) {
-    alignas(32) u8 m[32]; for (u32 i = 0; i < 32; i++) m[i] = (u8)((i & 12) + (order >> (2 * (3 - (i & 3))) & 3)); const __m256i mask = _mm256_load_si256((const __m256i*)m); u32 i = 0;
+    alignas(32) u8 m[32]; for (u32 i = 0; i < 32; i++) m[i] = (u8)((i & 12) + (order >> (2 * (3 - (i & 3))) & 3)); u32 i = 0;
+#if defined(__aarch64__)
+    const uint8x16_t mask = vld1q_u8(m);
+    for (; i + 4 <= texels; i += 4) vst1q_u8(dst + i * 4, vqtbl1q_u8(vld1q_u8(src + i * 4), mask));
+#else
+    const __m256i mask = _mm256_load_si256((const __m256i*)m);
     for (; i + 8 <= texels; i += 8) _mm256_storeu_si256((__m256i*)(dst + i * 4), _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + i * 4)), mask));
+#endif
     for (; i < texels; i++) for (u32 k = 0; k < 4; k++) dst[i * 4 + k] = src[i * 4 + m[k]];
 }
 void texels_from_guest(u8* out, const u8* src, const TexDesc& d, const Format& f, u32 w, u32 h, u32 depth) {

@@ -27,7 +27,9 @@ struct KzGameInfo {                        // from the game module
     const kz::SpuProgram* const* spu_programs; uint32_t spu_program_count;
 };
 
-#if defined(KZ_GAME_DLL)
+#if defined(__APPLE__) && defined(KZ_GAME_DLL)
+extern "C" __attribute__((visibility("default"))) const KzGameInfo* kz_game_link(const KzRuntimeLink* rt);
+#elif defined(KZ_GAME_DLL)
 extern "C" __declspec(dllexport) const KzGameInfo* kz_game_link(const KzRuntimeLink* rt);
 #else
 extern "C" const KzGameInfo* kz_game_link(const KzRuntimeLink* rt);

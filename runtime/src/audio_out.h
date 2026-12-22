@@ -1,4 +1,4 @@
-// Host side of cellAudio: turns 256-frame blocks of the console's 8-channel bus into Windows output and paces them.
+// Host side of cellAudio: paces 256-frame blocks of the console's 8-channel bus.
 #pragma once
 #include <kz/ppu_ops.h>
 #include <functional>
@@ -20,7 +20,15 @@ struct BlockClock {
     double advance(double buffered, double target);                    // buffered and target in frames; returns the period used, in seconds
 };
 
-struct AudioOutStats { unsigned long long blocks, underruns, late; double level, target, period_ppm; int channels, engine_period; bool device; };
+struct AudioOutStats {
+    unsigned long long blocks, underruns, late;
+    double level, target, period_ppm;
+    int channels, engine_period;
+    bool device;
+#ifdef __APPLE__
+    float peak; // Last block's stereo peak, so the silent sink's actual mix can be checked.
+#endif
+};
 int audio_device_channels();                                            // channels of the current default device's mix format; 2 when there is none
 void audio_out_start(std::function<void(float* bus, double out_time)> render); // render fills one zeroed bus block; out_time: seconds from now until it is heard
 void audio_out_stop();

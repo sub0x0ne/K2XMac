@@ -1,0 +1,5 @@
+4FAA0 visibility: the pixel count of a query
+54CE18 post effects: hands the frame's list of effect jobs to the SPUs
+7A84E0 job commands: an input filled by a transfer list (the skeleton of an animation job is not kept for the next job: game_fixes.cpp)
+4DCD38 particles: (re)starts a particle system
+9BC6C0 sound: starts the job that mixes the voices

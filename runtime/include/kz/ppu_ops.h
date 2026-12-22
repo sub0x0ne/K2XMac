@@ -121,7 +121,13 @@ KZ_INL void fcmp(PPUContext& c, int f, double a, double b) {
     c.cr[f * 4] = a < b; c.cr[f * 4 + 1] = a > b; c.cr[f * 4 + 2] = a == b; c.cr[f * 4 + 3] = a != a || b != b;
 }
 KZ_INL double to_s(double v) { return (double)(float)v; }
-KZ_INL double fma_(double a, double c, double b) { return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(c), _mm_set_sd(b))); }
+KZ_INL double fma_(double a, double c, double b) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    return __builtin_fma(a, c, b); // SIMDe scalar fallback rounds twice
+#else
+    return _mm_cvtsd_f64(_mm_fmadd_sd(_mm_set_sd(a), _mm_set_sd(c), _mm_set_sd(b)));
+#endif
+}
 // Single precision multiply-add. Rounding to double first and to single afterwards is wrong when the double result sits
 // exactly between two singles, so decide those cases from the part that the first rounding dropped.
 inline __declspec(noinline) double fmas_tie(double a, double c, double b, double r) {

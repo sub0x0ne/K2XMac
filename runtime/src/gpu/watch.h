@@ -5,6 +5,13 @@
 #include <atomic>
 
 namespace rsx {
+#if defined(__APPLE__) && defined(__aarch64__)
+constexpr u32 WATCH_PAGE_SHIFT = 14;                                   // Apple Silicon host page size is 16 KB
+#else
+constexpr u32 WATCH_PAGE_SHIFT = 12;                                   // 4 KB host pages
+#endif
+constexpr u32 WATCH_PAGE_SIZE = 1u << WATCH_PAGE_SHIFT;
+constexpr u32 WATCH_PAGE_MASK = WATCH_PAGE_SIZE - 1;
 extern std::atomic<u32> watch_epoch;                                   // changes whenever any page generation changes
 void watch_init(void (*flush_page)(u32 ea), bool (*holds)(u32 ea));  // holds: is this address a texel of a surface whose newest content is on the GPU?
                                                                                                  // flush_page runs on the queue thread: bring this GPU-owned page back to guest memory

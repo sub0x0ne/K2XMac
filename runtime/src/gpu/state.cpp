@@ -1,7 +1,15 @@
 // The front end: RSX registers, draws, clears, reports and flips. Runs on the command-queue thread and never waits for the GPU except
 // where the engine asks for a result.
 #include "state.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+static inline void cpu_pause() { asm volatile("yield"); }
+static inline uint64_t gpu_ticks() { uint64_t t; asm volatile("mrs %0, cntvct_el0" : "=r"(t)); return t; }
+#else
 #include <immintrin.h>
+static inline void cpu_pause() { _mm_pause(); }
+static inline uint64_t gpu_ticks() { return __rdtsc(); }
+#endif
 #include "icons.h"
 #include "post.h"
 #include "counter.h"
@@ -24,25 +32,8 @@ namespace rsx {
 FrameStats frame_stats;
 static u32 reg[0x800]; static inline u32& R(u32 m) { return reg[m >> 2]; } static float F(u32 m) { return std::bit_cast<float>(reg[m >> 2]); }
 
-// ---- what each method means to this renderer
-enum Kind : u8 { UNKNOWN, STATE, NOTED, TRIGGER, EXPECT };             // NOTED: recorded, listed at exit, no effect here. EXPECT: only one value is implemented
+// ---- what each method means to this renderer (the table itself is shared: gpu/methods.h)
 static u8 kind[0x800]; static u32 expected[0x800]; static bool written[0x800]; static std::vector<u16> unexpected; // registers whose value is not implemented; fatal at the next draw
-struct Note { u16 from, to; Kind k; u32 value; const char* what; };
-static const Note TABLE[] = {
-    { 0x000, 0x000, NOTED, 0, "bind object" }, { 0x100, 0x100, NOTED, 0, "no operation" }, { 0x110, 0x110, NOTED, 0, "wait for idle (commands already run in order)" },
-    { 0x180, 0x188, NOTED, 0, "notify and texture contexts (addresses carry their own location)" }, { 0x18C, 0x198, STATE }, { 0x19C, 0x1A4, NOTED, 0, "vertex and semaphore contexts" }, { 0x1A8, 0x1A8, STATE }, { 0x1AC, 0x1B0, NOTED, 0, "clip id and culling contexts" }, { 0x1B4, 0x1B8, STATE },
-    { 0x200, 0x22C, STATE }, { 0x230, 0x230, NOTED, 0, "depth compression tag" }, { 0x234, 0x23C, NOTED, 0, "surface state" }, { 0x280, 0x28C, STATE }, { 0x2B8, 0x2B8, EXPECT, 0, "window offset" }, { 0x2BC, 0x2BC, EXPECT, 0, "window clip type" }, { 0x2C0, 0x2DC, NOTED, 0, "window clip rectangles" },
-    { 0x300, 0x300, NOTED, 0, "dither (8-bit targets only)" }, { 0x304, 0x364, STATE }, { 0x368, 0x368, EXPECT, 0x1D01, "flat shading" }, { 0x36C, 0x388, STATE }, { 0x394, 0x398, STATE },
-    { 0x3B0, 0x3B0, EXPECT, 0x00100000, "control 0 (floating-point depth)" }, { 0x3B8, 0x3B8, STATE }, { 0x3BC, 0x3BC, EXPECT, 0, "line smoothing" }, { 0x3C0, 0x3FC, NOTED, 0, "anisotropic spread" }, { 0x8C0, 0x8C4, STATE }, { 0x8CC, 0x8CC, NOTED, 0, "fog mode (no shipped program reads the fog input)" }, { 0x8D0, 0x8D4, NOTED, 0, "fog parameters" },
-    { 0x8E4, 0x8E4, STATE }, { 0x900, 0x97C, NOTED, 0, "vertex texture units (no shipped vertex program samples; the translator stops on one that does)" }, { 0xA00, 0xA04, STATE }, { 0xA20, 0xA3C, STATE }, { 0xA60, 0xA60, EXPECT, 0, "polygon offset for points" }, { 0xA64, 0xA64, EXPECT, 0, "polygon offset for lines" }, { 0xA68, 0xA7C, STATE },
-    { 0xB00, 0xB3C, NOTED, 0, "texture filter optimisation" }, { 0xB40, 0xB64, STATE }, { 0xB80, 0xBFC, TRIGGER }, { 0x142C, 0x142C, EXPECT, 0, "two-sided colours" }, { 0x1438, 0x1438, NOTED, 0, "clearing the depth culling memory" }, { 0x1450, 0x1450, NOTED, 0, "internal tuning" }, { 0x1478, 0x1478, EXPECT, 0, "user clip planes" }, { 0x147C, 0x14FC, STATE },
-    { 0x1500, 0x15FC, TRIGGER }, { 0x1680, 0x16BC, STATE }, { 0x1710, 0x1714, NOTED, 0, "vertex cache invalidation (guest memory is tracked)" }, { 0x1718, 0x1718, NOTED, 0, "vertex cache invalidation" }, { 0x1738, 0x177C, STATE }, { 0x17C8, 0x17C8, TRIGGER }, { 0x17CC, 0x17CC, TRIGGER }, { 0x1800, 0x1800, TRIGGER }, { 0x1804, 0x1804, NOTED, 0, "depth culling statistics" },
-    { 0x1808, 0x1818, TRIGGER }, { 0x181C, 0x1820, STATE }, { 0x1824, 0x1824, TRIGGER }, { 0x1828, 0x1834, STATE }, { 0x1838, 0x1838, EXPECT, 0, "polygon smoothing" }, { 0x183C, 0x187C, STATE }, { 0x1880, 0x18FC, TRIGGER }, { 0x1900, 0x193C, TRIGGER }, { 0x1940, 0x197C, TRIGGER }, { 0x1980, 0x19FC, TRIGGER }, { 0x1A00, 0x1BFC, STATE }, { 0x1C00, 0x1CFC, TRIGGER },
-    { 0x1D00, 0x1D3C, NOTED, 0, "texture colour key" }, { 0x1D60, 0x1D60, STATE }, { 0x1D64, 0x1D64, NOTED, 0, "internal tuning" }, { 0x1D78, 0x1D7C, STATE }, { 0x1D80, 0x1D80, NOTED, 0, "surface compression" }, { 0x1D84, 0x1D84, NOTED, 0, "depth culling" }, { 0x1D88, 0x1D90, STATE }, { 0x1D94, 0x1D94, TRIGGER }, { 0x1D98, 0x1D9C, NOTED, 0, "clear rectangle" }, { 0x1DAC, 0x1DB0, STATE },
-    { 0x1DB4, 0x1DB4, EXPECT, 0, "line stipple" }, { 0x1DB8, 0x1DB8, NOTED, 0, "line stipple pattern" }, { 0x1E40, 0x1E7C, TRIGGER }, { 0x1E94, 0x1E94, NOTED, 0, "vertex engine mode" }, { 0x1E98, 0x1E9C, TRIGGER }, { 0x1EA0, 0x1EA0, STATE }, { 0x1EA4, 0x1EAC, NOTED, 0, "depth culling limits" }, { 0x1EE0, 0x1EE0, STATE }, { 0x1EE4, 0x1EE4, EXPECT, 0, "point size attenuation" }, { 0x1EE8, 0x1EE8, STATE },
-    { 0x1EF8, 0x1EF8, NOTED, 0, "vertex program time limit" }, { 0x1EFC, 0x1F7C, TRIGGER }, { 0x1FC0, 0x1FC0, STATE }, { 0x1FC4, 0x1FC4, EXPECT, 0x06144321, "vertex output routing" }, { 0x1FC8, 0x1FC8, EXPECT, 0xEDCBA987, "vertex output routing" }, { 0x1FCC, 0x1FCC, EXPECT, 0x6F, "vertex output routing" }, { 0x1FD0, 0x1FD0, EXPECT, 0x00171615, "vertex output routing" }, { 0x1FD4, 0x1FD4, EXPECT, 0x001B1A19, "vertex output routing" },
-    { 0x1FD8, 0x1FD8, NOTED, 0, "texture cache invalidation (guest memory is tracked)" }, { 0x1FE0, 0x1FE8, NOTED, 0, "internal tuning" }, { 0x1FEC, 0x1FEC, STATE }, { 0x1FF0, 0x1FF4, NOTED, 0, "vertex attribute masks (taken from the programs)" }, { 0x1FF8, 0x1FF8, NOTED, 0, "vertex branch bits (the translator stops on a branch)" },
-};
 static const char* what_is(u32 m) { for (auto& n : TABLE) if (m >= n.from && m <= n.to) return n.what ? n.what : ""; return ""; }
 bool backend_is_trigger(u32 m) { return m >= 0x2000 || kind[m >> 2] == TRIGGER; }
 static void expect_check(u32 i) { auto it = std::find(unexpected.begin(), unexpected.end(), (u16)i); bool bad = reg[i] != expected[i]; if (bad && it == unexpected.end()) unexpected.push_back((u16)i); else if (!bad && it != unexpected.end()) unexpected.erase(it); }
@@ -98,7 +89,7 @@ static void store_word(u32 ea, u32 v) { std::atomic_ref<u32>(*(u32*)guest(ea)).s
 static std::atomic<u32> report_pending[4096];                        // per address: reports whose pixel count is still to come
 void report_wait(u32 ea) { // the engine's main thread is about to read one
     auto& n = report_pending[ea >> 4 & 4095]; if (!n.load(std::memory_order_acquire)) return; const u64 t0 = gcm_time_ns(); bool told = false;
-    while (n.load(std::memory_order_acquire)) { for (int i = 0; i < 32; i++) _mm_pause(); if (!told && gcm_time_ns() - t0 > 2000000000ull) { told = true; kz_log("gpu: the engine has waited 2 s for the pixel count at %08X", ea); } }
+    while (n.load(std::memory_order_acquire)) { for (int i = 0; i < 32; i++) cpu_pause(); if (!told && gcm_time_ns() - t0 > 2000000000ull) { told = true; kz_log("gpu: the engine has waited 2 s for the pixel count at %08X", ea); } }
     timeline("report wait", ea, (u32)(gcm_time_ns() - t0));
 }
 static bool deliver() { // in order, as far as the results exist
@@ -296,7 +287,7 @@ static u32 attr_bytes(u32 type, u32 size) { switch (type) { case VT_S1: case VT_
 
 struct IndexOut { u32 off = 0, count = 0; u8 bytes = 0; u32 lo = 0, hi = 0; VkPrimitiveTopology topo{}; };
 static std::vector<u32> scratch, lists;
-static VkPrimitiveTopology native_topology(u32 p) { switch (p) { case 1: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST; case 2: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST; case 4: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; case 5: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; case 6: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; case 7: case 10: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; default: return VK_PRIMITIVE_TOPOLOGY_MAX_ENUM; } }
+static VkPrimitiveTopology native_topology(u32 p) { switch (p) { case 1: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST; case 2: return VK_PRIMITIVE_TOPOLOGY_LINE_LIST; case 4: return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; case 5: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; case 6: return VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP; case 7: case 10: return vk.triangle_fans ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN : VK_PRIMITIVE_TOPOLOGY_MAX_ENUM; default: return VK_PRIMITIVE_TOPOLOGY_MAX_ENUM; } }
 // Turns one run of indices into list primitives.
 static void to_lists(const u32* v, u32 n, std::vector<u32>& o) {
     auto tri = [&](u32 a, u32 b, u32 c) { o.push_back(a); o.push_back(b); o.push_back(c); };
@@ -313,13 +304,30 @@ static VkPrimitiveTopology list_topology() { return prim == 1 ? VK_PRIMITIVE_TOP
 
 // Big-endian indices to host order; true when the restart index occurs. lo and hi take in the range of the values.
 static bool read_indices(const u8* g, u32 n, bool wide, u32 stop, u32* d, u32& lo, u32& hi) {
-    __m256i mn = _mm256_set1_epi32(-1), mx = _mm256_setzero_si256(), hit = _mm256_setzero_si256(); const __m256i st = _mm256_set1_epi32((int)stop); u32 i = 0;
+    u32 i = 0; bool found = false;
+#if defined(__aarch64__)
+    uint32x4_t mn = vdupq_n_u32(~0u), mx = vdupq_n_u32(0), hit = vdupq_n_u32(0); const uint32x4_t st = vdupq_n_u32(stop);
+    if (wide) {
+        for (; i + 4 <= n; i += 4) { uint32x4_t v = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(g + i * 4))); hit = vorrq_u32(hit, vceqq_u32(v, st)); mn = vminq_u32(mn, v); mx = vmaxq_u32(mx, v); vst1q_u32(d + i, v); }
+    } else {
+        for (; i + 8 <= n; i += 8) {
+            uint16x8_t raw = vreinterpretq_u16_u8(vrev16q_u8(vld1q_u8(g + i * 2)));
+            uint32x4_t v0 = vmovl_u16(vget_low_u16(raw)), v1 = vmovl_u16(vget_high_u16(raw));
+            hit = vorrq_u32(hit, vorrq_u32(vceqq_u32(v0, st), vceqq_u32(v1, st)));
+            mn = vminq_u32(mn, vminq_u32(v0, v1)); mx = vmaxq_u32(mx, vmaxq_u32(v0, v1));
+            vst1q_u32(d + i, v0); vst1q_u32(d + i + 4, v1);
+        }
+    }
+    lo = std::min(lo, vminvq_u32(mn)); hi = std::max(hi, vmaxvq_u32(mx)); found = vmaxvq_u32(hit) != 0;
+#else
+    __m256i mn = _mm256_set1_epi32(-1), mx = _mm256_setzero_si256(), hit = _mm256_setzero_si256(); const __m256i st = _mm256_set1_epi32((int)stop);
     if (wide) { const __m256i sw = _mm256_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
         for (; i + 8 <= n; i += 8) { __m256i v = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(g + i * 4)), sw); hit = _mm256_or_si256(hit, _mm256_cmpeq_epi32(v, st)); mn = _mm256_min_epu32(mn, v); mx = _mm256_max_epu32(mx, v); _mm256_storeu_si256((__m256i*)(d + i), v); } }
     else { const __m128i sw = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
         for (; i + 8 <= n; i += 8) { __m256i v = _mm256_cvtepu16_epi32(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(g + i * 2)), sw)); hit = _mm256_or_si256(hit, _mm256_cmpeq_epi32(v, st)); mn = _mm256_min_epu32(mn, v); mx = _mm256_max_epu32(mx, v); _mm256_storeu_si256((__m256i*)(d + i), v); } }
-    alignas(32) u32 a[8], b[8]; _mm256_store_si256((__m256i*)a, mn); _mm256_store_si256((__m256i*)b, mx); bool found = !_mm256_testz_si256(hit, hit);
+    alignas(32) u32 a[8], b[8]; _mm256_store_si256((__m256i*)a, mn); _mm256_store_si256((__m256i*)b, mx); found = !_mm256_testz_si256(hit, hit);
     for (int k = 0; k < 8; k++) { lo = std::min(lo, a[k]); hi = std::max(hi, b[k]); }
+#endif
     for (; i < n; i++) { u32 v; if (wide) { memcpy(&v, g + i * 4, 4); v = __builtin_bswap32(v); } else { u16 h; memcpy(&h, g + i * 2, 2); v = __builtin_bswap16(h); } d[i] = v; found |= v == stop; lo = std::min(lo, v); hi = std::max(hi, v); }
     return found;
 }
@@ -354,7 +362,7 @@ ranged:
     u32 lo = ~0u, hi = 0; for (u32 v : scratch) { lo = std::min(lo, v); hi = std::max(hi, v); } o.lo = lo; o.hi = hi; o.count = (u32)scratch.size(); o.bytes = hi - lo < 0xFFFF ? 2 : 4; return true; // stored relative to lo
 }
 
-static FProg* fprog; static const u8* fprog_code; static u64 part[6], part_at; static void lap(int i) { u64 t = __rdtsc(); part[i] += t - part_at; part_at = t; } // cycles of draw() by stage, printed with KZ_GPU_TRACE
+static FProg* fprog; static const u8* fprog_code; static u64 part[6], part_at; static void lap(int i) { u64 t = gpu_ticks(); part[i] += t - part_at; part_at = t; } // cycles of draw() by stage, printed with KZ_GPU_TRACE
 // The dark corners: a picture of 256x256 laid over the whole frame right after the post effects, by the program that also draws the HUD's pictures. So it is known by what is in it, read once for each address.
 static constexpr u64 VIGNETTE_PICTURE = 0x5271D600604EA0E0ull;
 static bool is_vignette() {
@@ -394,7 +402,7 @@ static void draw_now() {
         u32 stride = 0; if (use_inline) for (u32 n = 0; n < 16; n++) if (u32 f = R(VTXFMT + n * 4); f >> 4 & 15) stride += (attr_bytes(f & 15, f >> 4 & 15) + 3) & ~3u;
         u32 count = imm ? imm : stride ? (u32)inline_words.size() * 4 / stride : 0; if (!count) return; batches_.assign(1, { 0, count }); indexed_batches = false; inline_index.clear();
     }
-    part_at = __rdtsc(); if (!gather(ix)) return;
+    part_at = gpu_ticks(); if (!gather(ix)) return;
     lap(0);
 
     // programs
@@ -477,7 +485,24 @@ static void draw_now() {
     if (vi.indexed) memcpy(out, consts, sizeof consts); else for (u16 c : vi.consts) { memcpy(out, consts[c], 16); out += 4; }
 
     // indices
-    if (ix.bytes) { u32 lo = rebase ? ix.lo : 0; if (!rebase && ix.hi >= 0xFFFF) ix.bytes = 4; RingPtr r = ring_alloc(ix.count * ix.bytes, 4); ix.off = r.off; const u32* s = scratch.data(); if (ix.bytes == 2) { u16* d = (u16*)r.p; u32 i = 0; const __m256i l = _mm256_set1_epi32((int)lo); for (; i + 16 <= ix.count; i += 16) { __m256i a = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i*)(s + i)), l), b = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i*)(s + i + 8)), l); _mm256_storeu_si256((__m256i*)(d + i), _mm256_permute4x64_epi64(_mm256_packus_epi32(a, b), 0xD8)); } for (; i < ix.count; i++) d[i] = (u16)(s[i] - lo); } else { u32* d = (u32*)r.p; for (u32 i = 0; i < ix.count; i++) d[i] = s[i] - lo; } }
+    if (ix.bytes) {
+        u32 lo = rebase ? ix.lo : 0; if (!rebase && ix.hi >= 0xFFFF) ix.bytes = 4; RingPtr r = ring_alloc(ix.count * ix.bytes, 4); ix.off = r.off; const u32* s = scratch.data();
+        if (ix.bytes == 2) {
+            u16* d = (u16*)r.p; u32 i = 0;
+#if defined(__aarch64__)
+            const uint32x4_t l = vdupq_n_u32(lo);
+            for (; i + 8 <= ix.count; i += 8) {
+                uint16x4_t a = vmovn_u32(vsubq_u32(vld1q_u32(s + i), l));
+                uint16x4_t b = vmovn_u32(vsubq_u32(vld1q_u32(s + i + 4), l));
+                vst1q_u16(d + i, vcombine_u16(a, b));
+            }
+#else
+            const __m256i l = _mm256_set1_epi32((int)lo);
+            for (; i + 16 <= ix.count; i += 16) { __m256i a = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i*)(s + i)), l), b = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i*)(s + i + 8)), l); _mm256_storeu_si256((__m256i*)(d + i), _mm256_permute4x64_epi64(_mm256_packus_epi32(a, b), 0xD8)); }
+#endif
+            for (; i < ix.count; i++) d[i] = (u16)(s[i] - lo);
+        } else { u32* d = (u32*)r.p; for (u32 i = 0; i < ix.count; i++) d[i] = s[i] - lo; }
+    }
 
     lap(4);
     // fragment uniforms
@@ -605,7 +630,7 @@ static void trigger(u32 m, u32 v) {
     switch (m) {
     case BEGIN_END:
         if (v) { prim = v; in_begin = true; batches_.clear(); inline_words.clear(); inline_index.clear(); immediate.clear(); indexed_batches = false; }
-        else if (in_begin && dry) { in_begin = false; dry_use(false); } else if (in_begin) { in_begin = false; u64 w = stat_wait_us, t = __rdtsc(); draw(); if (stat_wait_us == w) { draw_cycles += __rdtsc() - t; timed_draws++; } } return;
+        else if (in_begin && dry) { in_begin = false; dry_use(false); } else if (in_begin) { in_begin = false; u64 w = stat_wait_us, t = gpu_ticks(); draw(); if (stat_wait_us == w) { draw_cycles += gpu_ticks() - t; timed_draws++; } } return;
     case VERTEX_BATCH: add_batch(v, false); return;
     case INDEX_BATCH: add_batch(v, true); return;
     case INLINE_ARRAY: inline_words.push_back(__builtin_bswap32(v)); return;
@@ -715,7 +740,7 @@ void backend_tick(int why) {
     if (why != RSX_IDLE) { guest_tick++; watch_service(); return; }
     if ((!releases.empty() || cur->present.src) && !cur->cmds.empty()) batch_submit(); batch_poll(); deliver(); watch_service(); pause_tick();
 }
-static double us_per_draw() { return timed_draws ? draw_cycles / (double)timed_draws * ((gcm_time_ns() - ns0) / 1e3) / (double)(__rdtsc() - tsc0) : 0; }
+static double us_per_draw() { return timed_draws ? draw_cycles / (double)timed_draws * ((gcm_time_ns() - ns0) / 1e3) / (double)(gpu_ticks() - tsc0) : 0; }
 static u64 last_flip_ns, flip_count; static u32 shot_every; static std::string shot_dir = "build/shots"; std::string kz_shot_now; /* file for the next frame */ bool kz_shot_more = false; /* with it the surfaces and a check of the textures */ // KZ_SHOT=n: every nth frame goes to KZ_SHOT_DIR
 static void set_size(u32 w, u32 h); static bool size_differs(); void backend_size(u32 w, u32 h); static void follow_options(bool first = false);
 void flip_hidden(); // pause_screen.cpp
@@ -735,14 +760,14 @@ void backend_flip(u32 offset, u32 pitch, u32 w, u32 h) {
     textures_trim(); total_draws += frame_stats.draws; u64 now = gcm_time_ns(); static u64 since, frames; frames++;
     if (now - since > 1000000000ull) { char t[160]; snprintf(t, sizeof t, "Killzone 2 - %.1f fps, %u draws, %u passes, %u batches%s", since ? frames * 1e9 / (now - since) : 0.0, frame_stats.draws, frame_stats.passes, frame_stats.batches, pipeline_pending() ? ", compiling" : ""); set_window_title(t); since = now; frames = 0; }
     static const double slow = [] { const char* e = getenv("KZ_SLOW"); return e ? atof(e) : 0.0; }(); if (slow) { // KZ_SLOW=ms: logs what was done in frames longer than that, next to the usual
-        static u64 o[20]; const double k = 1e3 * ((now - ns0) / 1e9) / (double)(__rdtsc() - tsc0) * 1e0; u64 v[20] = { stat_texture_hashes, stat_texture_uploads, stat_texture_bytes >> 10, stat_write_faults.load(), stat_read_faults.load(), stat_pipelines, stat_waits, stat_wait_us, stat_surface_loads, stat_flushes, stat_takeovers, stat_gpu_ns / 1000, draw_cycles, part[0], part[1], part[2], part[3], part[4], part[5] };
+        static u64 o[20]; const double k = 1e3 * ((now - ns0) / 1e9) / (double)(gpu_ticks() - tsc0) * 1e0; u64 v[20] = { stat_texture_hashes, stat_texture_uploads, stat_texture_bytes >> 10, stat_write_faults.load(), stat_read_faults.load(), stat_pipelines, stat_waits, stat_wait_us, stat_surface_loads, stat_flushes, stat_takeovers, stat_gpu_ns / 1000, draw_cycles, part[0], part[1], part[2], part[3], part[4], part[5] };
         double ms = (now - last_flip_ns) / 1e6; if (flip_count > 10 && (ms > slow || flip_count % 200 == 0)) kz_log("frame %llu: %.1f ms; %u draws, %u clears, %u passes, %u batches; hashes %llu, uploads %llu (%llu KB), write faults %llu, read faults %llu, pipelines %llu, waits %llu (%llu us), loads %llu, flushes %llu, takeovers %llu, gpu %llu us; draw() %.2f ms: indices %.2f, programs %.2f, targets %.2f, textures %.2f, vertices %.2f, state %.2f", flip_count, ms, frame_stats.draws, frame_stats.clears, frame_stats.passes, frame_stats.batches, v[0] - o[0], v[1] - o[1], v[2] - o[2], v[3] - o[3], v[4] - o[4], v[5] - o[5], v[6] - o[6], v[7] - o[7], v[8] - o[8], v[9] - o[9], v[10] - o[10], v[11] - o[11], (v[12] - o[12]) * k, (v[13] - o[13]) * k, (v[14] - o[14]) * k, (v[15] - o[15]) * k, (v[16] - o[16]) * k, (v[17] - o[17]) * k, (v[18] - o[18]) * k);
         memcpy(o, v, sizeof o); }
     static FILE* times = [] { const char* e = getenv("KZ_FRAMES"); return e ? fopen(e, "wb") : nullptr; }(); if (times) { fwrite(&now, 8, 1, times); fflush(times); } // KZ_FRAMES=file: the time of every flip in ns
     if (flip_count <= 3 || flip_count % 600 == 0 || (trace && flip_count % 50 == 0)) kz_log("gpu: flip %llu, %.2f us per draw, GPU %.2f ms per frame, buffer %08X, %u draws, %u clears, %u passes, %u batches; waits %llu (%llu us), surface loads %llu, copies to guest %llu, takeovers %llu, texture checks %llu, uploads %llu (%llu KB), write faults %llu, pipelines %llu (%llu stalls, %llu us)", flip_count, us_per_draw(), [] { static u64 n, f; double v = (stat_gpu_ns - n) / 1e6 / std::max<u64>(flip_count - f, 1); n = stat_gpu_ns; f = flip_count; return v; }(), offset, frame_stats.draws, frame_stats.clears, frame_stats.passes, frame_stats.batches, stat_waits, stat_wait_us, stat_surface_loads, stat_flushes, stat_takeovers, stat_texture_hashes, stat_texture_uploads, stat_texture_bytes >> 10, stat_write_faults.load(), stat_pipelines, stat_pipeline_stalls.load(), stat_pipeline_stall_us);
     if (flip_count % 600 == 0) kz_log("gpu: the end of %llu frames was set aside, %llu times needed early", aside_count, aside_early);
-    if (flip_count % 600 == 0) { static u64 b[6]; double k = ((gcm_time_ns() - ns0) / 1e3) / (double)(__rdtsc() - tsc0) / 600; kz_log("gpu: us per frame in draw(): indices %.0f, programs %.0f, targets %.0f, textures %.0f, vertices %.0f, state and pass %.0f", (part[0] - b[0]) * k, (part[1] - b[1]) * k, (part[2] - b[2]) * k, (part[3] - b[3]) * k, (part[4] - b[4]) * k, (part[5] - b[5]) * k); memcpy(b, part, sizeof b); }
-    if (trace && flip_count % 50 == 0) { static u64 b[6]; double k = ((gcm_time_ns() - ns0) / 1e3) / (double)(__rdtsc() - tsc0) / 50; kz_log("trace: us per frame in draw(): indices %.0f, programs %.0f, targets %.0f, textures %.0f, vertices %.0f, state and pass %.0f", (part[0] - b[0]) * k, (part[1] - b[1]) * k, (part[2] - b[2]) * k, (part[3] - b[3]) * k, (part[4] - b[4]) * k, (part[5] - b[5]) * k); memcpy(b, part, sizeof b); }
+    if (flip_count % 600 == 0) { static u64 b[6]; double k = ((gcm_time_ns() - ns0) / 1e3) / (double)(gpu_ticks() - tsc0) / 600; kz_log("gpu: us per frame in draw(): indices %.0f, programs %.0f, targets %.0f, textures %.0f, vertices %.0f, state and pass %.0f", (part[0] - b[0]) * k, (part[1] - b[1]) * k, (part[2] - b[2]) * k, (part[3] - b[3]) * k, (part[4] - b[4]) * k, (part[5] - b[5]) * k); memcpy(b, part, sizeof b); }
+    if (trace && flip_count % 50 == 0) { static u64 b[6]; double k = ((gcm_time_ns() - ns0) / 1e3) / (double)(gpu_ticks() - tsc0) / 50; kz_log("trace: us per frame in draw(): indices %.0f, programs %.0f, targets %.0f, textures %.0f, vertices %.0f, state and pass %.0f", (part[0] - b[0]) * k, (part[1] - b[1]) * k, (part[2] - b[2]) * k, (part[3] - b[3]) * k, (part[4] - b[4]) * k, (part[5] - b[5]) * k); memcpy(b, part, sizeof b); }
     frame_stats = {}; last_flip_ns = now; if (follow_settings && !aside_playing) { const PortSettings p = port_settings(); backend_size(p.width, p.height); follow_options(); }
 }
 void backend_report() {
@@ -773,7 +798,7 @@ static void follow_options(bool first) {
     kz_log("gpu: %u samples%s, post effects at %ux%u%s", ms_n, ms_resolve == 0 ? " with the console's filter" : ms_resolve == 2 ? ", one of them shown" : "", 640 * post_scale, 360 * post_scale, post_off ? ", some off" : ""); pipelines_for(ms_n, ms_resolve);
 }
 void backend_start(const VulkanOptions& o) {
-    tsc0 = __rdtsc(); ns0 = gcm_time_ns(); set_defaults(); set_size(o.width, o.height); batch_closing = closing; InitOptions io; io.window = o.window; io.validate = o.validate; vk_init(io); if (o.load_programs) { const char* p = getenv("KZ_PROGRAMS"); programs_load(p ? p : "gamedata/shaders/programs.bin"); }
+    tsc0 = gpu_ticks(); ns0 = gcm_time_ns(); set_defaults(); set_size(o.width, o.height); batch_closing = closing; InitOptions io; io.window = o.window; io.validate = o.validate; vk_init(io); if (o.load_programs) { const char* p = getenv("KZ_PROGRAMS"); programs_load(p ? p : "gamedata/shaders/programs.bin"); }
     pipeline_init(o.cache_dir); follow_options(true); watch_init(surface_flush_page, surface_holds); if (const char* s = getenv("KZ_SHOT")) { shot_every = atoi(s); std::error_code ec; if (const char* d = getenv("KZ_SHOT_DIR")) shot_dir = d; std::filesystem::create_directories(shot_dir, ec); }
 }
 static void start() {

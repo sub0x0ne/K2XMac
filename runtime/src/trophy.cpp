@@ -5,19 +5,28 @@
 #include <cstdlib>
 #include <ctime>
 #include <deque>
+#include <fstream>
 #include <mutex>
 
 // ---- TROPHY.TRP: big-endian {u32 magic DCA24D00, u32 version, u64 size, u32 entries, u32 entry size, ..}, entries from 0x40: {char name[32], u64 offset, u64 size, u32 flags}
 bool TrophyStore::file(const char* name, std::vector<u8>& out) const {
-    FILE* f = _wfopen(trp_.c_str(), L"rb"); if (!f) return false; u8 h[64]; bool ok = false;
-    if (fread(h, 1, 64, f) == 64 && ld32(h) == 0xDCA24D00) {
-        u32 n = ld32(h + 16), es = ld32(h + 20);
-        for (u32 i = 0; i < n && es >= 48 && es <= 256 && !ok; i++) {
-            u8 e[256]; if (_fseeki64(f, 64 + (s64)i * es, SEEK_SET) || fread(e, 1, es, f) != es) break; if (strncmp((char*)e, name, 32)) continue;
-            u64 at = ld64(e + 32), sz = ld64(e + 40); if (sz > 64 << 20) break; out.resize(sz); ok = !_fseeki64(f, (s64)at, SEEK_SET) && fread(out.data(), 1, sz, f) == sz; break;
-        }
+    std::ifstream f(trp_, std::ios::binary);
+    u8 h[64];
+    if (!f.read((char*)h, sizeof h) || ld32(h) != 0xDCA24D00) return false;
+    u32 n = ld32(h + 16), es = ld32(h + 20);
+    if (es < 48 || es > 256) return false;
+    for (u32 i = 0; i < n; ++i) {
+        u8 e[256];
+        if (!f.read((char*)e, es)) return false;
+        if (strncmp((char*)e, name, 32)) continue;
+        u64 at = ld64(e + 32), sz = ld64(e + 40);
+        if (sz > 64 << 20 || at > INT64_MAX || !f.seekg((s64)at)) return false;
+        out.resize(sz);
+        if (f.read((char*)out.data(), sz)) return true;
+        out.clear();
+        return false;
     }
-    fclose(f); return ok;
+    return false;
 }
 static std::string between(const std::string& s, const std::string& a, const std::string& b) { size_t i = s.find(a); if (i == s.npos) return ""; i += a.size(); size_t e = s.find(b, i); return e == s.npos ? "" : s.substr(i, e - i); }
 static std::string unescape(std::string s) { static const char* m[][2] = { {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&amp;", "&"} }; for (auto& r : m) for (size_t i; (i = s.find(r[0])) != s.npos;) s.replace(i, strlen(r[0]), r[1]); return s; }
@@ -52,14 +61,20 @@ static void notice(const TrophyStore& s, int id) { auto& t = s.all().at(id); kz_
 HLE(sceNpTrophyInit) { std::lock_guard g(lock); if (on) RET(T_ALREADY_INIT); on = true; RET(OK); }
 HLE(sceNpTrophyTerm) { std::lock_guard g(lock); if (!on) RET(T_NOT_INIT); on = false; ctxs.clear(); handles.clear(); RET(OK); }
 HLE(sceNpTrophyCreateContext) { // (context*, {char id[9], zero, u8 number}*, signature*, options). The signature authenticates the set against PSN; locally it has no use.
-    std::lock_guard g(lock); if (!on) RET(T_NOT_INIT); u32 c = A32(1); if (!A32(0) || !c) RET(T_ARGUMENT); char s[16]; snprintf(s, sizeof s, "%.9s_%02u", (char*)P(c), ld8(P(c + 10)));
+    std::lock_guard g(lock); if (!on) RET(T_NOT_INIT); u32 c = A32(1); if (!A32(0) || !c) RET(T_ARGUMENT);
+    // The set is a single component under both the disc and progress roots.
+    for (u32 i = 0; i < 9; ++i) {
+        u8 ch = ld8(P(c + i));
+        if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_')) RET(T_ARGUMENT);
+    }
+    char s[16]; snprintf(s, sizeof s, "%.9s_%02u", (char*)P(c), ld8(P(c + 10)));
     u32 id = next_id++; ctxs[id].set = s; st32(P(A(0)), id); RET(OK);
 }
 HLE(sceNpTrophyCreateHandle) { std::lock_guard g(lock); if (!on) RET(T_NOT_INIT); if (!A32(0)) RET(T_ARGUMENT); u32 id = next_id++; handles[id] = false; st32(P(A(0)), id); RET(OK); }
-HLE(sceNpTrophyDestroyContext) { std::lock_guard g(lock); RET(!on ? T_NOT_INIT : ctxs.erase(A32(0)) ? OK : T_UNKNOWN_CTX); }
-HLE(sceNpTrophyDestroyHandle) { std::lock_guard g(lock); RET(!on ? T_NOT_INIT : handles.erase(A32(0)) ? OK : T_UNKNOWN_HANDLE); }
+HLE(sceNpTrophyDestroyContext) { std::lock_guard g(lock); RET(!on ? T_NOT_INIT : ctxs.erase(A32(0)) ? u32(OK) : T_UNKNOWN_CTX); }
+HLE(sceNpTrophyDestroyHandle) { std::lock_guard g(lock); RET(!on ? T_NOT_INIT : handles.erase(A32(0)) ? u32(OK) : T_UNKNOWN_HANDLE); }
 HLE(sceNpTrophyAbortHandle) { std::lock_guard g(lock); auto i = handles.find(A32(0)); if (i == handles.end()) RET(T_UNKNOWN_HANDLE); i->second = true; RET(OK); } // a later call with this handle stops; calls here take milliseconds
-static u32 check(u32 c, u32 h, bool ready) { if (!on) return T_NOT_INIT; auto i = ctxs.find(c); if (i == ctxs.end()) return T_UNKNOWN_CTX; auto k = handles.find(h); if (k == handles.end()) return T_UNKNOWN_HANDLE; if (k->second) return T_ABORT; return ready && !i->second.ready ? T_NOT_REGISTERED : OK; }
+static u32 check(u32 c, u32 h, bool ready) { if (!on) return T_NOT_INIT; auto i = ctxs.find(c); if (i == ctxs.end()) return T_UNKNOWN_CTX; auto k = handles.find(h); if (k == handles.end()) return T_UNKNOWN_HANDLE; if (k->second) return T_ABORT; return ready && !i->second.ready ? T_NOT_REGISTERED : u32(OK); }
 HLE(sceNpTrophyRegisterContext) { // (context, handle, status callback(context, status, done, total, argument), argument, options)
     // The console installs the set here and reports 0 not installed / 2 installed, then 4, 5, 6, 7 while working. The set is read straight from the disc, so it is always "installed".
     u32 c = A32(0), h = A32(1), fn = A32(2), arg = A32(3); { std::lock_guard g(lock); if (u32 e = check(c, h, false)) RET(e); }

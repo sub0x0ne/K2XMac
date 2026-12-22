@@ -1,20 +1,31 @@
 // Programs and the pipelines made from them. Compilation runs on background threads; every pipeline ever used is remembered on disk
 // and prepared at the next start, so a compile can only interrupt play the first time a combination appears.
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <share.h>
+#include <io.h>
+#else
+#include <chrono>
+#include <pthread.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "pipeline.h"
 #include "watch.h"
+#include "../gcm.h"
 #include "../runtime.h"
 #include "../cpus.h"
 #include "../rsx_backend.h"
 #include <array>
-#include <share.h>
 #include <algorithm>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
-#include <io.h>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -110,8 +121,12 @@ FProg* fprog_get(u32 ea, u32 control, const u8** code) {
     image = k.p->code; const u8* i = k.consts.data(); for (u16 q : k.p->buffered) { memcpy(&image[q * 16], i, 16); i += 16; } if (code) *code = image.data(); return k.p;
 }
 void fprog_constants(const FProg& p, const u8* code, u8* out) {
+#if defined(__aarch64__)
+    for (u16 q : p.buffered) { vst1q_u8(out, vrev16q_u8(vld1q_u8(code + q * 16))); out += 16; }
+#else
     const __m128i order = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14); // big-endian halves, low half first
     for (u16 q : p.buffered) { _mm_storeu_si128((__m128i*)out, _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(code + q * 16)), order)); out += 16; }
+#endif
 }
 
 // ---- pipelines
@@ -176,7 +191,8 @@ static VkPipeline build(const PipeKey& k) {
 }
 static thread_local bool wanted_now; // the draw waits for it
 static void run(Job* j) {
-    static const int slow = [] { const char* e = getenv("KZ_SLOW_PIPELINES"); return e ? atoi(e) : 0; }(); if (slow && wanted_now) Sleep(slow); // tests: a driver that takes so many ms for a pipeline (AMD RX 6700 XT: 20 to 40, at times 600)
+    static const int slow = [] { const char* e = getenv("KZ_SLOW_PIPELINES"); return e ? atoi(e) : 0; }();
+    if (slow && wanted_now) std::this_thread::sleep_for(std::chrono::milliseconds(slow)); // tests: a driver that takes so many ms for a pipeline (AMD RX 6700 XT: 20 to 40, at times 600)
     VkPipeline p = build(j->key); j->pipe->p = p;
     { std::lock_guard g(job_mutex); j->state = 2; j->pipe->ready.store(true, std::memory_order_release); } job_done.notify_all(); unsaved++; pending--;
 }
@@ -184,11 +200,21 @@ static void save_cache() {
     if (dir.empty() || !unsaved.exchange(0)) return;
     size_t n = 0; vkGetPipelineCacheData(vk.dev, cache, &n, nullptr); std::vector<u8> d(n); if (vkGetPipelineCacheData(vk.dev, cache, &n, d.data()) != VK_SUCCESS) return;
     std::string t = dir + "/driver_cache.tmp"; FILE* f = fopen(t.c_str(), "wb"); if (!f) return;
-    bool ok = fwrite(d.data(), 1, n, f) == n; ok &= !fclose(f); if (ok) MoveFileExA(t.c_str(), (dir + "/driver_cache.bin").c_str(), MOVEFILE_REPLACE_EXISTING);
+    bool ok = fwrite(d.data(), 1, n, f) == n; ok &= !fclose(f);
+#ifdef _WIN32
+    if (ok) MoveFileExA(t.c_str(), (dir + "/driver_cache.bin").c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+    if (ok) rename(t.c_str(), (dir + "/driver_cache.bin").c_str());
+#endif
 }
 static std::mutex save_mutex; static bool stopping;
 static void worker() {
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); SetThreadDescription(GetCurrentThread(), L"gpu pipelines");
+#elif defined(__APPLE__)
+    pthread_setname_np("gpu pipelines");
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
     for (;;) {
         Job* j; bool now; { std::unique_lock g(job_mutex); job_cv.wait(g, [] { return !urgent.empty() || !background.empty(); }); now = !urgent.empty(); auto& q = urgent.empty() ? background : urgent; j = q.front(); q.pop_front(); }
         int z = 0; if (j->state.compare_exchange_strong(z, 1)) { wanted_now = now; run(j); }
@@ -228,9 +254,9 @@ Pipeline* pipeline_get(const PipeKey& k) {
     lp = enqueue(k, true); if (const PipeKey p = for_list(k); !on_disk.count(p)) key_write(p); return lp;
 }
 VkPipeline pipeline_wait(Pipeline* p) { // called by the recorder: the draw cannot be skipped
-    Job* j; { std::lock_guard g(job_mutex); j = jobs[p]; } LARGE_INTEGER f, s, e; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&s); int z = 0;
+    Job* j; { std::lock_guard g(job_mutex); j = jobs[p]; } const u64 s = gcm_time_ns(); int z = 0;
     if (j->state.compare_exchange_strong(z, 1)) { wanted_now = true; run(j); wanted_now = false; } else { std::unique_lock g(job_mutex); job_done.wait(g, [&] { return j->state == 2; }); }
-    QueryPerformanceCounter(&e); stat_pipeline_stalls++; stat_pipeline_stall_us += (e.QuadPart - s.QuadPart) * 1000000 / f.QuadPart; return p->p;
+    stat_pipeline_stalls++; stat_pipeline_stall_us += (gcm_time_ns() - s) / 1000; return p->p;
 }
 void pipelines_for(u32 n, u32 resolve) {
     if (n == 2 && !resolve) return; std::vector<PipeKey> l; u32 c = 0; for (auto& [k, p] : pipes) if (const PipeKey q = plain(k); !memcmp(&q, &k, sizeof k)) if (const PipeKey r = raised(k, n, resolve); memcmp(&r, &k, sizeof k) && !pipes.count(r)) l.push_back(r);
@@ -246,7 +272,13 @@ void pipeline_init(const std::string& d, u32 threads) {
     u32 n = threads ? threads : std::max(1u, cpu_count() / 2 - 1); for (u32 i = 0; i < n; i++) std::thread(worker).detach();
     if (dir.empty()) return;
     // One running game writes the list; further ones only read it.
-    const std::string path = dir + "/pipelines.bin"; read("/pipelines.bin"); if (FILE* f = fopen(path.c_str(), "ab")) fclose(f); key_file = _fsopen(path.c_str(), "r+b", _SH_DENYWR);
+    const std::string path = dir + "/pipelines.bin"; read("/pipelines.bin"); if (FILE* f = fopen(path.c_str(), "ab")) fclose(f);
+#ifdef _WIN32
+    key_file = _fsopen(path.c_str(), "r+b", _SH_DENYWR);
+#else
+    key_file = fopen(path.c_str(), "r+b");
+    if (key_file && flock(fileno(key_file), LOCK_EX | LOCK_NB) != 0) { fclose(key_file); key_file = nullptr; }
+#endif
     u32 v = 0, count = 0, bad = 0, old = 0; if (data.size() >= 4) memcpy(&v, data.data(), 4); std::vector<PipeKey> keys; std::vector<u8> z; bool known = v == KEY_VERSION;
     for (size_t at = known ? 4 : data.size(); at + 20 + sizeof(PipeKey) <= data.size();) { // whatever is damaged is left out: the search goes on byte by byte until the next record
         u32 h[5]; memcpy(h, &data[at], 20); const bool o = h[0] == RECORD_OLD; const size_t head = o ? 16 : 20; u32 nb = h[3] & 0xFFFF; const u64 size = head + sizeof(PipeKey) + h[1] + (u64)h[2] + nb * 2ull;
@@ -264,7 +296,14 @@ void pipeline_init(const std::string& d, u32 threads) {
     std::vector<PipeKey> more; for (const PipeKey& k : keys) { PipeKey m = k; for (int n = 0; n < 16; n++) if (m.tex[n] & TK_SAMPLES && !(m.tex[n] & (TK_MS | TK_MSD))) m.tex[n] |= n == 9 || n < 2 ? TK_MSD : n >= 10 && n <= 12 ? TK_MS : 0; if (memcmp(&m, &k, sizeof m)) { if (const PipeKey c = for_card(m); !pipes.count(c)) { enqueue(c, false); count++; } if (!on_disk.count(m)) { on_disk[m] = true; more.push_back(m); } } }
     if (count) kz_log("gpu: preparing %u pipelines from earlier runs%s", count, vk.depth24 == VK_FORMAT_D24_UNORM_S8_UINT ? "" : ", with 32-bit depth"); if (bad) kz_log("gpu: %u damaged entries in %s are left out", bad, path.c_str());
     if (!key_file) { kz_log("gpu: %s is in use by another game, this one only reads it", path.c_str()); return; }
-    if (!known || bad || old) { _chsize_s(_fileno(key_file), 0); rewind(key_file); v = KEY_VERSION; fwrite(&v, 4, 1, key_file); for (auto& k : keys) key_write(k); fflush(key_file); } else fseek(key_file, 0, SEEK_END);
+    if (!known || bad || old) {
+#ifdef _WIN32
+        _chsize_s(_fileno(key_file), 0);
+#else
+        if (ftruncate(fileno(key_file), 0) != 0) {}
+#endif
+        rewind(key_file); v = KEY_VERSION; fwrite(&v, 4, 1, key_file); for (auto& k : keys) key_write(k); fflush(key_file);
+    } else fseek(key_file, 0, SEEK_END);
     for (auto& k : more) key_write(k); fflush(key_file);
 }
 
@@ -355,7 +394,7 @@ int prepare_pipelines(const char* cache_dir, const char* programs, u32 threads, 
     InitOptions o; o.window = false; o.cache_dir = cache_dir; vk_init(o);
     programs_load(programs); const u64 before = stat_pipelines; pipeline_init(cache_dir, threads ? threads : std::max(1u, std::thread::hardware_concurrency())); // nothing else runs: all of them
     const u32 total = (u32)(stat_pipelines - before);              // queued; some are already being compiled
-    for (u32 left; (left = pipeline_pending()) > 0; Sleep(100)) if (progress) progress(total - left, total);
+    for (u32 left; (left = pipeline_pending()) > 0; std::this_thread::sleep_for(std::chrono::milliseconds(100))) if (progress) progress(total - left, total);
     if (progress) progress(total, total);
     pipeline_save(); vk_shutdown(); return (int)total;
 }

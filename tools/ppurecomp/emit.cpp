@@ -486,7 +486,7 @@ void emit(S& o, const Func& f) {
     fn = &f;
     has_setjmp = false;
     if (fn_setjmp) for (u32 a : f.code) { u32 w = word(a); has_setjmp |= (w >> 26 == 18 || w >> 26 == 16) && (w & 1) && btarget(a, w) == fn_setjmp; }
-    if (hooked.count(f.start)) o += F("PPU_FUNC(orig_%08X) {\n", f.start); // sub_X is then a function of the runtime (runtime/src), which may call orig_X
+    if (hooked.count(f.start)) o += F("PPU_ORIG(orig_%08X) {\n", f.start); // sub_X is then a function of the runtime (runtime/src), which may call orig_X
     else o += F("PPU_FUNC(sub_%08X) {\n", f.start);
     if (fn_longjmp && f.start == fn_longjmp) o += "  u32 jb = (u32)ctx.r[3];\n";
     // The runtime pairs every guest context with a host stack (runtime/src/fiber.cpp). Declared here and not in a header, because only these two functions need it.

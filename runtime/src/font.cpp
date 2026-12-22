@@ -1,16 +1,21 @@
 // cellFont, as far as the engine uses it: glyph outlines from a system font set.
 // The game draws its own text with vector fonts from its archive and turns to the system font for characters those lack. The console's
-// system fonts are part of its firmware, not of the game, so installed Windows fonts stand in. Such characters therefore look slightly different
+// system fonts are part of its firmware, not of the game, so installed host fonts stand in. Such characters therefore look slightly different
 // from a PS3; each one is logged the first time it is used.
 #include "hle.h"
+#ifdef __APPLE__
+#include <CoreText/CoreText.h>
+#include <CoreGraphics/CoreGraphics.h>
+#else
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#pragma comment(lib, "gdi32.lib")
+#endif
 #include <algorithm>
 #include <mutex>
 #include <set>
 #include <vector>
-#pragma comment(lib, "gdi32.lib")
 
 static constexpr u32 ARENA = 0xE1000000, SLOT = 0x4000, SLOTS = 256; // one glyph per slot
 static constexpr u32 NO_GLYPH = 0x80540023;
@@ -20,6 +25,92 @@ static std::mutex lock; static std::vector<u32> free_slots;
 struct Pt { float x, y; u8 on; };
 struct Glyph { float w, h, bx, by, adv; std::vector<Pt> pts; std::vector<u16> ends; };
 
+static void close_contour(Glyph& g, size_t first) {
+    // The guest closes contours implicitly.
+    while (g.pts.size() > first + 1 && g.pts.back().on &&
+           g.pts.back().x == g.pts[first].x && g.pts.back().y == g.pts[first].y) g.pts.pop_back();
+    g.ends.push_back((u16)(g.pts.size() - 1));
+}
+
+#ifdef __APPLE__
+struct Outline {
+    Glyph& g;
+    size_t first = 0;
+
+    void close() {
+        if (g.pts.size() > first) close_contour(g, first);
+        first = g.pts.size();
+    }
+    void add(CGPoint p, u8 on = 1) { g.pts.push_back({float(p.x), float(p.y), on}); }
+
+    // CFF fonts use cubics. Subdivide until the midpoint-matched quadratic
+    // differs by less than 0.1 font unit per axis (error <= |third difference| / 20).
+    void cubic(CGPoint a, CGPoint b, CGPoint c, CGPoint d) {
+        if (std::abs(d.x - a.x + 3 * (b.x - c.x)) <= 2 && std::abs(d.y - a.y + 3 * (b.y - c.y)) <= 2) {
+            add({(3 * (b.x + c.x) - a.x - d.x) / 4, (3 * (b.y + c.y) - a.y - d.y) / 4}, 0);
+            add(d);
+            return;
+        }
+        auto mid = [](CGPoint p, CGPoint q) { return CGPoint{(p.x + q.x) / 2, (p.y + q.y) / 2}; };
+        CGPoint ab = mid(a, b), bc = mid(b, c), cd = mid(c, d);
+        CGPoint left = mid(ab, bc), right = mid(bc, cd), center = mid(left, right);
+        cubic(a, ab, left, center);
+        cubic(center, right, cd, d);
+    }
+    static void visit(void* data, const CGPathElement* element) {
+        auto& out = *static_cast<Outline*>(data);
+        auto* p = element->points;
+        switch (element->type) {
+        case kCGPathElementMoveToPoint: out.close(); out.add(p[0]); break;
+        case kCGPathElementAddLineToPoint: out.add(p[0]); break;
+        case kCGPathElementAddQuadCurveToPoint: out.add(p[0], 0); out.add(p[1]); break;
+        case kCGPathElementAddCurveToPoint: {
+            auto a = out.g.pts.back();
+            out.cubic({a.x, a.y}, p[0], p[1], p[2]);
+            break;
+        }
+        case kCGPathElementCloseSubpath: out.close(); break;
+        }
+    }
+};
+
+static bool load_glyph(wchar_t ch, Glyph& g) {
+    // Reject lone surrogates and BMP noncharacters even if a font maps them.
+    if ((ch >= 0xD800 && ch <= 0xDFFF) || (ch >= 0xFDD0 && ch <= 0xFDEF) || ch >= 0xFFFE) return false;
+    UniChar c = static_cast<UniChar>(ch);
+    CTFontRef font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, EM, nullptr);
+    if (!font) return false;
+    CGGlyph id;
+    if (!CTFontGetGlyphsForCharacters(font, &c, &id, 1) || !id) {
+        CFStringRef text = CFStringCreateWithCharacters(nullptr, &c, 1);
+        CTFontRef fallback = text ? CTFontCreateForString(font, text, CFRangeMake(0, 1)) : nullptr;
+        if (text) CFRelease(text);
+        CFRelease(font);
+        if (!fallback) return false;
+        font = fallback;
+        // LastResort maps missing characters to generic placeholder outlines.
+        CFStringRef name = CTFontCopyPostScriptName(font);
+        bool placeholder = CFEqual(name, CFSTR("LastResort"));
+        CFRelease(name);
+        if (placeholder || !CTFontGetGlyphsForCharacters(font, &c, &id, 1) || !id) {
+            CFRelease(font);
+            return false;
+        }
+    }
+    CGRect b = CTFontGetBoundingRectsForGlyphs(font, kCTFontOrientationHorizontal, &id, nullptr, 1);
+    double advance = CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &id, nullptr, 1);
+    g = {float(b.size.width), float(b.size.height), float(CGRectGetMinX(b)), float(CGRectGetMaxY(b)), float(advance), {}, {}};
+    CGPathRef path = CTFontCreatePathForGlyph(font, id, nullptr);
+    CFRelease(font);
+    if (path) {
+        Outline out{g};
+        CGPathApply(path, &out, Outline::visit);
+        out.close();
+        CGPathRelease(path);
+    }
+    return !g.ends.empty() || CGRectIsEmpty(b); // spaces have an advance but no outline
+}
+#else
 static bool load_glyph(wchar_t ch, Glyph& g) { // in font units, y up
     static HDC dc = CreateCompatibleDC(nullptr); static std::vector<HFONT> fonts;
     if (fonts.empty()) for (auto n : { L"Segoe UI", L"Yu Gothic UI", L"Malgun Gothic", L"Microsoft YaHei UI", L"Segoe UI Symbol" })
@@ -40,13 +131,13 @@ static bool load_glyph(wchar_t ch, Glyph& g) { // in font units, y up
                 for (int i = 0; i < c->cpfx; i++) g.pts.push_back({ fx(c->apfx[i].x), fx(c->apfx[i].y), (u8)(c->wType == TT_PRIM_LINE || i == c->cpfx - 1) });
                 p += sizeof(TTPOLYCURVE) + (c->cpfx - 1) * sizeof(POINTFX);
             }
-            while (g.pts.size() > first + 1 && g.pts.back().on && g.pts.back().x == g.pts[first].x && g.pts.back().y == g.pts[first].y) g.pts.pop_back(); // contours close implicitly
-            g.ends.push_back((u16)(g.pts.size() - 1)); at = end;
+            close_contour(g, first); at = end;
         }
         return true;
     }
     return false;
 }
+#endif
 static float rf(u32 a) { return std::bit_cast<float>(ld32(P(a))); }
 static void wf(u32 a, float v) { st32(P(a), std::bit_cast<u32>(v)); }
 static void put_metrics(u32 o, const Glyph& g, float sx, float sy) { // {w, h, horizontal {x, y, advance}, vertical {x, y, advance}}
@@ -62,7 +153,7 @@ HLE(cellFontInitLibraryFreeTypeWithRevision) { st32(P(A(2)), ARENA); RET(OK); } 
 HLE(cellFontEndLibrary) { RET(OK); }
 HLE(cellFontOpenFontset) { // (library, {type, map}*, font*): the font keeps its scale at +4 and +8
     u32 t = A32(1), f = A32(2); if (ld32(P(t + 4)) != 1) kz_fatal(&ctx, "cellFontOpenFontset: character map %u is not Unicode", ld32(P(t + 4)));
-    kz_log("system font set %X opened: Windows fonts stand in for the console's", ld32(P(t))); wf(f + 4, 16); wf(f + 8, 16); RET(OK);
+    kz_log("system font set %X opened: host fonts stand in for the console's", ld32(P(t))); wf(f + 4, 16); wf(f + 8, 16); RET(OK);
 }
 HLE(cellFontCloseFont) { RET(OK); }
 HLE(cellFontSetScalePixel) { u32 f = A32(0); wf(f + 4, (float)ctx.f[1].d); wf(f + 8, (float)ctx.f[2].d); RET(OK); }

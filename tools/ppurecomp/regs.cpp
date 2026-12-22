@@ -292,7 +292,7 @@ static S local(S s) {
 
 bool regs_emit(S& o, const Func& f) {
     Fn& n = fns.at(f.start); if (n.special) return false; liveness(n); bool has_setjmp = false; for (auto& i : n.ins) has_setjmp |= fn_setjmp && i.kind == Ins::CALL && i.to == fn_setjmp;
-    o += F(n.hooked ? "PPU_FUNC(orig_%08X) {\n" : "PPU_FUNC(sub_%08X) {\n", f.start); // sub_X is then a function of the runtime (runtime/src), which may call orig_X
+    o += F(n.hooked ? "PPU_ORIG(orig_%08X) {\n" : "PPU_FUNC(sub_%08X) {\n", f.start); // sub_X is then a function of the runtime (runtime/src), which may call orig_X
     // where the variables may be newer than the context
     auto flow = [&](const Ins& i, B d, const Need& after) { // d: before. after: live after it
         switch (i.kind) {

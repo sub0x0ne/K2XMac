@@ -3,6 +3,7 @@
 // A monitor with a variable refresh (G-SYNC, FreeSync, Windows' dynamic refresh) shows each frame when it is presented: its blanks follow the presents,
 // so they are not followed. It is recognised by the time between blanks: with a fixed refresh it is a whole number of periods (more than one when a busy
 // thread missed some), with a variable one anything.
+#ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
 #include "display_sync.h"
@@ -84,3 +85,41 @@ bool display_wait() {
     if (static const bool log = getenv("KZ_PRESENT_LOG") != nullptr; log) { LARGE_INTEGER q; QueryPerformanceCounter(&q); kz_log("refresh %lld", q.QuadPart); }
     return true;
 }
+#else
+#include "display_sync.h"
+#include "runtime.h"
+#include <cstdio>
+#include <cstdlib>
+#ifdef __APPLE__
+#include <CoreGraphics/CoreGraphics.h>
+#endif
+
+void display_window(void*) {}
+void display_size(int& w, int& h) {
+    static const u64 told = [] { int a = 0, b = 0; const char* e = getenv("KZ_SCREEN"); return e && sscanf(e, "%dx%d", &a, &b) == 2 ? (u64)a << 32 | (u32)b : 0; }();
+    if (told) { w = (int)(told >> 32); h = (int)(u32)told; return; }
+#ifdef __APPLE__
+    CGDirectDisplayID id = CGMainDisplayID();
+    if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id)) {
+        w = (int)CGDisplayModeGetPixelWidth(mode);
+        h = (int)CGDisplayModeGetPixelHeight(mode);
+        CGDisplayModeRelease(mode);
+        if (w >= 320 && h >= 200) return;
+    }
+#endif
+    w = 1920; h = 1080;
+}
+double display_hz() {
+#ifdef __APPLE__
+    CGDirectDisplayID id = CGMainDisplayID();
+    if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id)) {
+        double hz = CGDisplayModeGetRefreshRate(mode);
+        CGDisplayModeRelease(mode);
+        if (hz > 1.0) return hz;
+    }
+#endif
+    return 60.0;
+}
+double display_follow(bool* sync) { if (sync) *sync = false; return display_hz(); }
+bool display_wait() { return false; }
+#endif

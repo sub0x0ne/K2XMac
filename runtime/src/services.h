@@ -10,7 +10,7 @@ std::filesystem::path fs_disc_root();                                  // the fo
 std::filesystem::path fs_update_root();                                // the update's folder (BCES00081 or BCUS98116: PARAM.SFO, USRDIR); empty without one
 const char* fs_title_id();                                             // the update's TITLE_ID: where it is on the console's drive, /dev_hdd0/game/<id>
 bool fs_updated();
-bool fs_guest_file(uint32_t guest_path, std::filesystem::path& host); // a game path on the host (false: no such mount)
+bool fs_guest_file(uint32_t guest_path, std::filesystem::path& host); // a game file on the host (false: not a file the game can have)
 bool sfo_parse(const std::vector<u8>& d, const char* key, std::vector<u8>& out);
 bool read_file(const std::filesystem::path& p, std::vector<u8>& out);
 bool write_file_synced(const std::filesystem::path& p, const void* d, size_t n);   // data has reached the disk when this returns true

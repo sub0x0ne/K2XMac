@@ -154,6 +154,7 @@ static uint32_t go(uint32_t fn) { progress++; current = std::string("control ") 
 CONTROL(test_ctl)
 CONTROL(test_pic)
 
+#ifndef KZ_SYNTHETIC_ONLY
 static void differential(const std::string& dir) {
     auto fill = read(dir + "/fill.bin"), d = read(dir + "/diff.bin"), eboot = read(std::string(KZ_EBOOT));
     const size_t rec = 32 + 4096; std::map<std::string, std::pair<int, int>> per; uint64_t insns = 0;
@@ -210,14 +211,27 @@ static void bench(const std::string& dir) {
     printf("bench: %d runs x 200, %.0f million SPU instructions per second\n", n, insns / run / 1e6);
 }
 
+#endif
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    ls = (uint8_t*)_aligned_malloc(kSpuLsSize, 4096); memset(ls, 0, kSpuLsSize);
+#ifdef _WIN32
+    ls = (uint8_t*)_aligned_malloc(kSpuLsSize, 4096);
+#else
+    ls = (uint8_t*)std::aligned_alloc(4096, kSpuLsSize);
+#endif
+    if (!ls) return 2;
+    memset(ls, 0, kSpuLsSize);
     std::string dir = argc > 1 ? argv[1] : KZ_TEST_DIR;
+#ifndef KZ_SYNTHETIC_ONLY
     std::thread([] { for (int last = -1;;) { std::this_thread::sleep_for(std::chrono::seconds(20));
         int p = progress; if (p == last) { printf("HANG in %s\n", current.c_str()); _exit(3); } last = p; } }).detach();
     if (argc > 2) { bench(dir); fflush(stdout); _exit(0); }
-    vectors(dir); estimates(); control_test_ctl(); control_test_pic(); differential(dir);
+#endif
+    vectors(dir); estimates(); control_test_ctl(); control_test_pic();
+#ifndef KZ_SYNTHETIC_ONLY
+    differential(dir);
+#endif
     printf("%d checks, %d failures\n", checks, failures);
-    fflush(stdout); _exit(failures != 0);
+    fflush(stdout); std::_Exit(failures != 0);
 }

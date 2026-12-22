@@ -4,10 +4,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if !defined(__aarch64__)
 #include <immintrin.h>
+#endif
 namespace ref {
+#if defined(__aarch64__)
+static u16 to_half(float v) { return std::bit_cast<u16>((_Float16)v); }
+static float from_half(u16 h) { return (float)std::bit_cast<_Float16>(h); }
+#else
 static u16 to_half(float v) { return (u16)_mm_extract_epi16(_mm_cvtps_ph(_mm_set_ss(v), 0), 0); }
 static float from_half(u16 h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h))); }
+#endif
 float half_round(float v) { return from_half(to_half(v)); }
 static float sat(float v) { return v > 0 ? v < 1 ? v : 1.f : 0.f; }    // NaN gives 0
 static float lim(float v, float a, float b) { return v > a ? v < b ? v : b : a; }

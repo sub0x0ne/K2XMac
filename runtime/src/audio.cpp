@@ -14,7 +14,7 @@ enum : u32 { E_ALREADY = 0x80310701, E_NOTINIT = 0x80310703, E_PARAM = 0x8031070
 static constexpr int PORTS = 8, HISTORY = 256;
 struct Port { bool open = false, run = false; u32 ch = 0, blocks = 0, data = 0, index = 0, room = 0; u64 tick = 0; float level = 1, now = 1; u64 stamp[HISTORY]; double power[BUS]; };
 static std::mutex lock; static Port ports[PORTS]; static std::vector<u64> queues; static bool on = false;
-static u32 cfg_ch, cfg_enc, cfg_mix; static int offered;                // offered: channels last reported to the game
+static std::mutex lifecycle; // Keep a new init out until quit finishes joining the mixer without the port lock.
 
 std::atomic<bool> audio_hush; // movie_pause.cpp: while set, everything runs but nothing is heard (a skipped film until it closes)
 std::atomic<bool> audio_paused; // movie_pause.cpp: while set, no port advances and no event goes out; the game's sound, and a movie paced by it, stand still
@@ -28,7 +28,7 @@ static void render(float* bus, double out_time) {
         for (auto& p : ports) {
             if (!p.run) continue; p.tick++; u32 b = (u32)(p.tick % p.blocks); const u8* s = P(p.data + b * p.ch * BLOCK * 4); float step = (p.level - p.now) / BLOCK;
             for (int f = 0; f < BLOCK; f++) { p.now += step; for (u32 c = 0; c < p.ch; c++, s += 4) { u32 w = ld32((u8*)s); float v; memcpy(&v, &w, 4); if (!(std::fabs(v) < 64)) v = 0; p.power[c] += v * v; bus[f * BUS + c] += v * p.now; } }
-            p.now = p.level; p.stamp[p.tick % HISTORY] = heard; std::atomic_ref<u64>(*(u64*)P(p.index)).store(_byteswap_uint64(b), std::memory_order_release);
+            p.now = p.level; p.stamp[p.tick % HISTORY] = heard; std::atomic_ref<u64>(*(u64*)P(p.index)).store(bs(u64(b)), std::memory_order_release);
         }
         q = queues;
         if (++n % 1875 == 0) for (int i = 0; i < PORTS; i++) if (ports[i].run) { // every 10 s: what reaches each port, in dB below full scale
@@ -39,8 +39,26 @@ static void render(float* bus, double out_time) {
     for (u64 k : q) if (u32 id = event_queue_by_key(k)) event_queue_push(id, k, 0, 0, 0); // a full queue means the game is behind; the console drops the event too
 }
 
-HLE(cellAudioInit) { std::lock_guard g(lock); if (on) RET(E_ALREADY); on = true; audio_out_start(render); RET(OK); }
-HLE(cellAudioQuit) { { std::lock_guard g(lock); if (!on) RET(E_NOTINIT); on = false; for (auto& p : ports) p.open = p.run = false; queues.clear(); } audio_out_stop(); RET(OK); }
+HLE(cellAudioInit) {
+    std::lock_guard start(lifecycle);
+    std::lock_guard g(lock);
+    if (on) RET(E_ALREADY);
+    audio_out_start(render);
+    on = true;
+    RET(OK);
+}
+HLE(cellAudioQuit) {
+    std::lock_guard stop(lifecycle);
+    {
+        std::lock_guard g(lock);
+        if (!on) RET(E_NOTINIT);
+        on = false;
+        for (auto& p : ports) p.open = p.run = false;
+        queues.clear();
+    }
+    audio_out_stop();
+    RET(OK);
+}
 HLE(cellAudioPortOpen) { // ({u64 channels, u64 blocks, u64 attributes, f32 level}*, port*)
     u32 a = A32(0); if (!a || !A32(1)) RET(E_PARAM); u64 ch = ld64(P(a)), bl = ld64(P(a + 8)), at = ld64(P(a + 16)); u32 w = ld32(P(a + 24)); float lv; memcpy(&lv, &w, 4);
     if ((ch != 2 && ch != 8) || (bl != 8 && bl != 16 && bl != 32)) RET(E_PARAM); if (at & ~0x1010ull) kz_fatal(&ctx, "audio port attributes %llX", at); // 0x10 system music, 0x1000 level given
@@ -71,10 +89,10 @@ HLE(cellAudioSetNotifyEventQueue) { // (key the queue was created with)
 }
 HLE(cellAudioRemoveNotifyEventQueue) { std::lock_guard g(lock); if (!on) RET(E_NOTINIT); for (size_t i = 0; i < queues.size(); i++) if (queues[i] == A(0)) { queues.erase(queues.begin() + i); RET(OK); } RET(E_QUEUE); }
 
-// ---- cellAudioOut. The primary output offers uncompressed sound with as many channels as the Windows device has. Compressed formats
+// ---- cellAudioOut. The primary output offers uncompressed sound with as many channels as the host sink has. Compressed formats
 // (Dolby Digital, DTS) are not offered, and there is no secondary output (a USB headset that gets its own sound).
 HLE(cellAudioOutGetSoundAvailability) { // (output, coding type, sample rates, option) -> channels, 0 = not possible
-    if (A32(0) || A32(1)) RET(0); bool r48 = A32(2) & 4; offered = audio_device_channels(); kz_log("audio output: %d channels", offered); RET(r48 ? offered : 0);
+    if (A32(0) || A32(1)) RET(0); bool r48 = A32(2) & 4; const int offered = audio_device_channels(); kz_log("audio output: %d channels", offered); RET(r48 ? offered : 0);
 }
 HLE(cellAudioOutGetNumberOfDevice) { RET(A32(0) == 0 ? 1 : A32(0) == 1 ? 0 : (s32)0x8002B242); }
 HLE(cellAudioOutGetDeviceInfo) { // (output, device, {u8 port type, mode count, state, reserved[3], u16 latency, {u8 type, channels, rates, reserved, u32 layout}[16]}*)
@@ -84,5 +102,5 @@ HLE(cellAudioOutGetDeviceInfo) { // (output, device, {u8 port type, mode count, 
 HLE(cellAudioOutConfigure) { // (output, {u8 channels, coding type, reserved[10], u32 down-mixer}*, option, wait)
     u32 c = A32(1); if (A32(0) == 1) RET(0x8002B246); if (A32(0) || !c) RET(0x8002B242); u32 ch = ld8(P(c)), enc = ld8(P(c + 1)), dm = ld32(P(c + 12));
     if (enc || (ch != 2 && ch != 6 && ch != 8) || dm > 2) { kz_log("audio output: %u channels, coding %u, down-mixer %u refused", ch, enc, dm); RET(0x8002B244); }
-    cfg_ch = ch; cfg_enc = enc; cfg_mix = dm; audio_out_config((int)ch, (Downmix)dm); kz_log("audio output: configured for %u channels, down-mixer %u", ch, dm); RET(OK);
+    audio_out_config((int)ch, (Downmix)dm); kz_log("audio output: configured for %u channels, down-mixer %u", ch, dm); RET(OK);
 }

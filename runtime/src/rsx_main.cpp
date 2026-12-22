@@ -1,12 +1,16 @@
 // Chooses the renderer, and captures the command stream for tools/rsxreplay.
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <dbghelp.h>
 #include <tlhelp32.h>
+#pragma comment(lib, "dbghelp.lib")
+#elif defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include "rsx_backend.h"
 #include "gcm.h"
-#pragma comment(lib, "dbghelp.lib")
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -55,13 +59,20 @@ static void cap_start() {
 namespace rsx { extern std::atomic<bool> kz_bug_key; extern std::string kz_shot_now; extern bool kz_shot_more; }
 static const char* bug_dir; static void cap_start();
 static void bug_key() {
-    static std::string file; if (!bug_dir || cap || !rsx::kz_bug_key.exchange(false)) return; time_t t = time(nullptr); tm b; localtime_s(&b, &t); char n[64]; strftime(n, sizeof n, "/bug_%Y%m%d_%H%M%S", &b);
+    static std::string file; if (!bug_dir || cap || !rsx::kz_bug_key.exchange(false)) return; time_t t = time(nullptr); tm b{};
+#ifdef _WIN32
+    localtime_s(&b, &t);
+#else
+    localtime_r(&t, &b);
+#endif
+    char n[64]; strftime(n, sizeof n, "/bug_%Y%m%d_%H%M%S", &b);
     file = std::string(bug_dir) + n; rsx::kz_shot_now = file + ".bmp"; rsx::kz_shot_more = true; file += ".kzc"; cap_path = file.c_str(); cap_from = flips_seen; cap_flips = 2; cap_start();
 }
 static void cap_stop() { if (cap) { fclose(cap); cap = nullptr; kz_log("gpu: capture finished"); } }
 
 // Says where the queue thread is when it stops making progress.
 static std::atomic<u64> beat{ 0 }; static std::atomic<u32> now_m{ 0 }, now_v{ 0 };
+#ifdef _WIN32
 static void gpu_stacks() { // host stacks of the threads named "gpu ..."; names need a build with debug information
     HANDLE p = GetCurrentProcess(), snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); THREADENTRY32 e{ sizeof e }; SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS); SymInitialize(p, nullptr, TRUE);
     for (BOOL ok = Thread32First(snap, &e); ok; ok = Thread32Next(snap, &e)) {
@@ -90,6 +101,10 @@ static void profile(double after) {
     }
     std::vector<std::pair<int, std::string>> v; for (auto& [k, n] : hits) v.push_back({ n, k }); std::sort(v.rbegin(), v.rend()); fprintf(stderr, "gpu queue profile, %d samples\n", total); for (size_t i = 0; i < v.size() && i < 45; i++) fprintf(stderr, "%5.1f%% %s\n", 100.0 * v[i].first / total, v[i].second.c_str()); fflush(stderr);
 }
+#else
+static void gpu_stacks() {}
+static void profile(double) {}
+#endif
 static void watchdog() { for (u64 last = 0;;) { std::this_thread::sleep_for(std::chrono::seconds(10)); u64 b = beat; if (b == last && b) kz_log("gpu: the queue thread has been inside one command for 10 seconds (method %04X = %08X, flip %u)", now_m.load(), now_v.load(), flips_seen), gpu_stacks(); last = b; } }
 void rsx_init() {
     std::thread(watchdog).detach(); if (const char* e = getenv("KZ_GPU_PROFILE")) std::thread(profile, atof(e)).detach();
@@ -127,7 +142,18 @@ void rsx_flip(u32 offset, u32 pitch, u32 w, u32 h) {
     if (cap) { u32 d[2] = { w, h }; rec(REC_FLIP, offset, pitch, d, 8); }
     if (cap && flips_seen >= cap_from + cap_flips) cap_stop(); else if (!cap && flips_seen == cap_from && !bug_dir) cap_start(); if (!replaying) bug_key(); // a capture starts where the commands run in order
 }
-void rsx_tick(int why) { static bool named; if (!named) { named = true; SetThreadDescription(GetCurrentThread(), L"gpu queue"); } now_m = 0xFFFF0000 + why; beat++; be->tick(why); if (cap && why != RSX_IDLE) rec(REC_TICK, why, 0); }
+void rsx_tick(int why) {
+    static bool named;
+    if (!named) {
+        named = true;
+#ifdef _WIN32
+        SetThreadDescription(GetCurrentThread(), L"gpu queue");
+#elif defined(__APPLE__)
+        pthread_setname_np("gpu queue");
+#endif
+    }
+    now_m = 0xFFFF0000 + why; beat++; be->tick(why); if (cap && why != RSX_IDLE) rec(REC_TICK, why, 0);
+}
 void rsx_report() { cap_stop(); be->report(); }
 bool rsx_release(u32 ea, u32 v) { bool later = be->release(ea, v); if (cap) rec(REC_SYNC, 0, 0); return later; }
 void rsx_discard(u32 ea, u32 size) { be->discard(ea, size); }

@@ -1,6 +1,15 @@
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "user32.lib")
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <CoreText/CoreText.h>
+#include <pthread.h>
+#endif
 #include "icons.h"
 #include "memory.h"
 #include "watch.h"
@@ -13,8 +22,6 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
-#pragma comment(lib, "gdi32.lib")
-#pragma comment(lib, "user32.lib")
 
 namespace rsx {
 static constexpr int W = 1024, H = 512, S = 4, CAP = 28, X0 = 624, Y0 = 334, X1 = 944, Y1 = 506; // the empty part
@@ -23,12 +30,39 @@ static std::mutex lock; static std::vector<KeyCap> wanted; static u32 sheet, gen
 
 // ---- drawing
 static int text_width(const std::string& utf8, int height, std::vector<u8>* cover, int* rows) { // coverage of white text, one byte per pixel
+#ifdef _WIN32
     HDC dc = CreateCompatibleDC(nullptr); const std::wstring s = text_wide(utf8.c_str()); HFONT f = CreateFontW(-height, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, VARIABLE_PITCH | FF_SWISS, s.size() > 3 ? L"Arial Narrow" : L"Arial"); HGDIOBJ of = SelectObject(dc, f); SIZE z{}; GetTextExtentPoint32W(dc, s.c_str(), (int)s.size(), &z);
     if (cover) {
         BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), z.cx, -z.cy, 1, 32, BI_RGB }; void* bits = nullptr; HBITMAP b = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0); HGDIOBJ ob = SelectObject(dc, b); SetBkColor(dc, 0); SetTextColor(dc, 0xFFFFFF); TextOutW(dc, 0, 0, s.c_str(), (int)s.size()); GdiFlush();
         cover->resize((size_t)z.cx * z.cy); for (size_t i = 0; i < cover->size(); i++) (*cover)[i] = ((u8*)bits)[i * 4 + 1]; *rows = z.cy; SelectObject(dc, ob); DeleteObject(b);
     }
     SelectObject(dc, of); DeleteObject(f); DeleteDC(dc); return z.cx;
+#elif defined(__APPLE__)
+    CTFontRef font = CTFontCreateWithName(utf8.size() > 3 ? CFSTR("HelveticaNeue-CondensedBold") : CFSTR("HelveticaNeue-Bold"), height, nullptr);
+    CFStringRef cf = CFStringCreateWithCString(nullptr, utf8.c_str(), kCFStringEncodingUTF8);
+    CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+    CGFloat white_c[2] = { 1.0, 1.0 }; CGColorRef white = CGColorCreate(gray, white_c);
+    const void* keys[] = { kCTFontAttributeName, kCTForegroundColorAttributeName };
+    const void* vals[] = { font, white };
+    CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFAttributedStringRef as = CFAttributedStringCreate(nullptr, cf, attrs);
+    CTLineRef line = CTLineCreateWithAttributedString(as);
+    CGFloat asc = 0, desc = 0, lead = 0;
+    int cx = std::max(1, (int)std::ceil(CTLineGetTypographicBounds(line, &asc, &desc, &lead)));
+    int cy = std::max(1, (int)std::ceil(asc + desc));
+    if (cover) {
+        cover->assign((size_t)cx * cy, 0);
+        CGContextRef cg = CGBitmapContextCreate(cover->data(), cx, cy, 8, cx, gray, kCGImageAlphaNone);
+        if (cg) {
+            CGContextSetTextPosition(cg, 0, desc);
+            CTLineDraw(line, cg);
+            CGContextRelease(cg);
+        }
+        if (rows) *rows = cy;
+    }
+    CFRelease(line); CFRelease(as); CFRelease(attrs); CGColorRelease(white); CGColorSpaceRelease(gray); CFRelease(cf); CFRelease(font);
+    return cx;
+#endif
 }
 static float box(float x, float y, float cx, float cy, float hw, float hh, float r) { float dx = std::fabs(x - cx) - hw + r, dy = std::fabs(y - cy) - hh + r; return std::min(std::max(dx, dy), 0.f) + std::hypot(std::max(dx, 0.f), std::max(dy, 0.f)) - r; } // distance to a rounded box, negative inside
 static float in(float d, float soft = .6f) { return std::clamp(.5f - d / soft, 0.f, 1.f); }
@@ -85,7 +119,12 @@ static void decode_bc3(const u8* d, std::vector<Px>& o) {
     }
 }
 static void build(std::vector<u8> texels, std::vector<KeyCap> caps, u32 gen) { // the enlargement is what the linear filter would show in between
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); std::vector<Px> src; decode_bc3(texels.data(), src); std::vector<Px> big((size_t)W * S * H * S);
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+    std::vector<Px> src; decode_bc3(texels.data(), src); std::vector<Px> big((size_t)W * S * H * S);
     for (int y = 0; y < H * S; y++) { float fy = (y + .5f) / S - .5f; int y0 = (int)std::floor(fy); int wy = (int)((fy - y0) * 256); const Px* a = &src[std::clamp(y0, 0, H - 1) * W], * b = &src[std::clamp(y0 + 1, 0, H - 1) * W]; Px* o = &big[(size_t)y * W * S];
         for (int x = 0; x < W * S; x++) { float fx = (x + .5f) / S - .5f; int x0 = (int)std::floor(fx), wx = (int)((fx - x0) * 256), i = std::clamp(x0, 0, W - 1), j = std::clamp(x0 + 1, 0, W - 1); auto f = [&](u8 p, u8 q, u8 r, u8 s) { return (u8)(((p * (256 - wx) + q * wx) * (256 - wy) + (r * (256 - wx) + s * wx) * wy + 32768) >> 16); }; o[x] = { f(a[i].b, a[j].b, b[i].b, b[j].b), f(a[i].g, a[j].g, b[i].g, b[j].g), f(a[i].r, a[j].r, b[i].r, b[j].r), f(a[i].a, a[j].a, b[i].a, b[j].a) }; } }
     for (auto& k : caps) if (k.over) for (int y = (k.y - 1) * S; y < (k.y + k.h + 1) * S; y++) for (int x = (k.x - 4) * S; x < std::min((k.x + k.w + 4) * S, W * S); x++) big[(size_t)y * W * S + x].a = 0; // nothing of the original's rim

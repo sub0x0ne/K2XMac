@@ -130,8 +130,13 @@ __declspec(noinline) inline void spu_transfer(SpuContext& c, uint32_t cmd) {
         for (; i < n; i += 16) _mm_storeu_si128((__m128i*)(d + i), _mm_loadu_si128((const __m128i*)(s + i)));
     }
     if (put) { // see lines_written in the runtime
+#ifdef __APPLE__
+        // Use the runtime's paired ARM memory fence before testing for sleepers.
+        spu_lines_written(p.eal, n);
+#else
         __asm__ volatile("" : : : "memory"); const __m256i a = _mm256_load_si256((const __m256i*)c.sleep_on), b = _mm256_load_si256((const __m256i*)c.sleep_on + 1);
         if (const __m256i o = _mm256_or_si256(a, b); !_mm256_testz_si256(o, o)) [[unlikely]] spu_lines_written(p.eal, n);
+#endif
     }
 }
 

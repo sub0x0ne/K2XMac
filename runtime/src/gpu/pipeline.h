@@ -29,6 +29,7 @@ void pipeline_init(const std::string& cache_dir, u32 threads = 0); // threads th
 void pipelines_for(u32 samples, u32 resolve);                           // MSAA changed: prepares in the background what was drawn so far, for that many samples
 void pipeline_save();
 u32 pipeline_pending();
+int prepare_pipelines(const char* cache_dir, const char* programs, u32 threads, void (*progress)(u32 done, u32 total));
 extern u64 stat_pipelines, stat_pipeline_stall_us; extern std::atomic<u64> stat_pipeline_stalls;
 
 constexpr u16 DEPTH_GENERAL = 0x4000; // with TargetKey::depth: the image is in VK_IMAGE_LAYOUT_GENERAL (Image::general)

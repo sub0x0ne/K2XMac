@@ -19,7 +19,11 @@ struct GuestThread {
     PPUContext ctx{};
     u32 id = 0, stack = 0, stack_size = 0, opd = 0;
     u64 arg = 0;
+#ifdef __APPLE__
+    std::atomic<s32> prio{1000};
+#else
     s32 prio = 1000;
+#endif
     std::string name;
     void* handle = nullptr;
     u64 exit_code = 0;
@@ -29,10 +33,15 @@ struct GuestThread {
 [[noreturn]] void kz_fatal(PPUContext* ctx, const char* fmt, ...);
 void kz_log(const char* fmt, ...);
 const char* kz_game_attach(const wchar_t* module);   // game_link.cpp: links the game module (nullptr: linked in) and builds kz_func_table; an error, or nullptr
+#ifdef __APPLE__
+PPUFunc* kz_game_orig(const char* name);
+PPUFunc* kz_game_sub(u32 addr);
+#endif
 
 // memory.  Guest allocations come back zeroed, as lv2 guarantees.
 void mem_init();
 void mem_commit(u32 addr, u32 size);
+void mem_decommit(u32 addr, u32 size);
 u32 mem_alloc(u32 size, u32 align);             // 0 when out of memory
 bool mem_free(u32 addr);
 void mem_info(u32& total, u32& available);
@@ -48,6 +57,11 @@ GuestThread* thread_self();
 GuestThread* thread_find(u64 id);
 GuestThread* thread_new(u32 opd, u64 arg, s32 prio, u32 stack_size, const char* name, bool joinable);
 void thread_start(GuestThread* t);
+#ifdef __APPLE__
+u32 thread_join(GuestThread* t);
+u32 thread_detach(GuestThread* t);
+bool mem_readable(u32 addr);
+#endif
 [[noreturn]] void thread_exit(u64 code);
 void profile_start();                           // profile.cpp: KZ_PROFILE
 void tls_configure(u32 image, u32 filesz, u32 memsz);

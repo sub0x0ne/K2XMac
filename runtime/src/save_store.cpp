@@ -1,8 +1,13 @@
 #include "save_store.h"
 #include "services.h"
+#ifdef __APPLE__
+#include <cstdio>
+bool save_sync(const std::filesystem::path& path, bool directory);
+#else
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
 namespace fs = std::filesystem;
 
 void (*SaveStore::step)(const char*) = nullptr;
@@ -15,6 +20,11 @@ bool SaveStore::valid_file(const std::string& n) {
     for (size_t i = 0; i < n.size(); i++) if (i != b && !good_char(n[i])) return false; return true;
 }
 
+#ifdef __APPLE__
+static bool move(const fs::path& a, const fs::path& b) {
+    return rename(a.c_str(), b.c_str()) == 0 && save_sync(b.parent_path(), true);
+}
+#else
 // Virus scanners and the search indexer open new files for a moment; a rename that meets them is repeated for up to two seconds.
 static bool move(const fs::path& a, const fs::path& b) {
     for (int i = 0; i < 40; i++) {
@@ -23,6 +33,7 @@ static bool move(const fs::path& a, const fs::path& b) {
     }
     return false;
 }
+#endif
 static void wipe(const fs::path& p) { std::error_code ec; if (fs::exists(p, ec)) { at("delete leftovers"); fs::remove_all(p, ec); } }
 
 void SaveStore::recover(const std::string& n) {
@@ -47,11 +58,18 @@ bool SaveStore::begin(const std::string& n, bool keep) {
     name_ = n; std::error_code ec; recover(n); fs::path t = side(".tmp");
     at("create temporary"); fs::create_directories(t, ec); if (ec) return false; open_ = true;
     if (keep && exists(n)) for (auto& e : fs::directory_iterator(dir(n), ec)) {
+#ifdef __APPLE__
+        if (!fs::is_regular_file(e.symlink_status(ec))) { if (ec) break; continue; }
+        at("copy");
+        if (!fs::copy_file(e.path(), t / e.path().filename(), ec)) { abort(); return false; }
+#else
         if (!e.is_regular_file()) continue; at("copy");
         fs::path to = t / e.path().filename(); if (!CopyFileW(e.path().c_str(), to.c_str(), TRUE)) { abort(); return false; }
+#endif
     }
     if (ec) { abort(); return false; } return true;
 }
+#ifndef __APPLE__
 bool SaveStore::write(const std::string& f, const void* d, size_t n, size_t off, bool trunc) {
     if (!open_) return false; at("write");
     HANDLE h = CreateFileW((side(".tmp") / f).c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0, nullptr); if (h == INVALID_HANDLE_VALUE) return false;
@@ -60,6 +78,8 @@ bool SaveStore::write(const std::string& f, const void* d, size_t n, size_t off,
     ok = ok && WriteFile(h, d, (DWORD)n, &w, nullptr) && w == n && (!trunc || SetEndOfFile(h)); CloseHandle(h); return ok;
 }
 bool SaveStore::erase(const std::string& f) { if (!open_) return false; at("erase"); return DeleteFileW((side(".tmp") / f).c_str()); }
+
+#endif
 
 // PARAM.SFO: little-endian header, index, sorted key table, data table. The fields are those the save-data library keeps.
 bool SaveStore::set_info(const SaveInfo& i) {
@@ -80,10 +100,18 @@ bool SaveStore::set_info(const SaveInfo& i) {
 bool SaveStore::commit() {
     if (!open_) return false; std::error_code ec;
     for (auto& e : fs::directory_iterator(side(".tmp"), ec)) {
+#ifdef __APPLE__
+        at("flush");
+        if (!save_sync(e.path(), false)) { abort(); return false; }
+#else
         at("flush"); HANDLE h = CreateFileW(e.path().c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
         bool ok = h != INVALID_HANDLE_VALUE && FlushFileBuffers(h); if (h != INVALID_HANDLE_VALUE) CloseHandle(h); if (!ok) { abort(); return false; }
+#endif
     }
     if (ec) { abort(); return false; }
+#ifdef __APPLE__
+    if (!save_sync(side(".tmp"), true)) { abort(); return false; }
+#endif
     at("mark complete"); if (!move(side(".tmp"), side(".new"))) { abort(); return false; }
     open_ = false; at("swap"); committing_ = true; recover(name_); committing_ = false; return true; // from here on the new save exists; the swap is the same one a restart would do
 }

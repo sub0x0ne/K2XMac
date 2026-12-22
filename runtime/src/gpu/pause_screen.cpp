@@ -4,9 +4,15 @@
 #include "state.h"
 #include "../gcm.h"
 #include "../port_text.h"
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <CoreText/CoreText.h>
+#endif
 #include <atomic>
 #include <cstring>
 #include <string>
@@ -21,6 +27,7 @@ static Image* screen = nullptr; static u64 last_ns = 0;
 static std::vector<u8> compose(u32& w, u32& h, int state = 1, float done = 0) { // BGRA, top row first; state 2: LOADING, its bar at done
     const VkRect2D r = shown_rect; const u32 sw = r.extent.width, sh = r.extent.height; h = std::min(sh ? sh : 720u, 1080u); w = sh ? (u32)((u64)sw * h / sh) : 1280;
     std::vector<u8> out((size_t)w * h * 4, 0);
+#ifdef _WIN32
     HDC dc = CreateCompatibleDC(nullptr); BITMAPINFO bi{}; bi.bmiHeader = { sizeof(BITMAPINFOHEADER), (LONG)w, -(LONG)h, 1, 32, BI_RGB }; void* bits = nullptr;
     HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0); HGDIOBJ old = SelectObject(dc, bm);
     if (state == 1 && shown_image && (shown_image->fmt == VK_FORMAT_B8G8R8A8_UNORM || shown_image->fmt == VK_FORMAT_B8G8R8A8_SRGB)) { // the frame, scaled down and darkened
@@ -50,6 +57,56 @@ static std::vector<u8> compose(u32& w, u32& h, int state = 1, float done = 0) { 
     for (size_t i = 0; i < out.size(); i += 4) { memcpy(&out[i], (u8*)bits + i, 3); out[i + 3] = 255; }
     if (const char* e = getenv("KZ_PAUSE_OUT")) if (FILE* f = fopen((std::string(e) + (state == 2 ? "_loading" : "_paused")).c_str(), "wb")) { fwrite(&w, 4, 1, f); fwrite(&h, 4, 1, f); fwrite(out.data(), 1, out.size(), f); fclose(f); } // tests
     SelectObject(dc, old); DeleteObject(bm); DeleteDC(dc); return out;
+#elif defined(__APPLE__)
+    if (state == 1 && shown_image && (shown_image->fmt == VK_FORMAT_B8G8R8A8_UNORM || shown_image->fmt == VK_FORMAT_B8G8R8A8_SRGB)) {
+        std::vector<u8> px = image_read(shown_image, 4); const u32 iw = shown_image->w;
+        for (u32 y = 0; y < h; y++) for (u32 x = 0; x < w; x++) { const u8* s = &px[((size_t)(y * sh / h) * iw + x * sw / w) * 4]; u8* d = &out[((size_t)y * w + x) * 4]; for (int c = 0; c < 3; c++) d[c] = (u8)(s[c] * 3 / 10); d[3] = 255; }
+    } else { for (size_t i = 3; i < out.size(); i += 4) out[i] = 255; }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef cg = CGBitmapContextCreate(out.data(), w, h, 8, w * 4, cs, uint32_t(kCGBitmapByteOrder32Little) | uint32_t(kCGImageAlphaPremultipliedFirst));
+    if (cg) {
+        auto fill = [&](float x0, float y0, float x1, float y1, int rr, int gg, int bb) {
+            CGContextSetRGBFillColor(cg, rr / 255.0, gg / 255.0, bb / 255.0, 1.0);
+            CGContextFillRect(cg, CGRectMake(x0, h - y1, x1 - x0, y1 - y0));
+        };
+        auto text = [&](const std::string& t, float y, float px, bool bold, int rr, int gg, int bb) {
+            CTFontRef f = CTFontCreateWithName(bold ? CFSTR("HelveticaNeue-Bold") : CFSTR("HelveticaNeue"), px, nullptr);
+            CGFloat comps[4] = { rr / 255.0, gg / 255.0, bb / 255.0, 1.0 }; CGColorRef col = CGColorCreate(cs, comps);
+            CFStringRef cf = CFStringCreateWithCString(nullptr, t.c_str(), kCFStringEncodingUTF8);
+            const void* ks[] = { kCTFontAttributeName, kCTForegroundColorAttributeName }; const void* vs[] = { f, col };
+            CFDictionaryRef attrs = CFDictionaryCreate(nullptr, ks, vs, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            CFAttributedStringRef as = CFAttributedStringCreate(nullptr, cf, attrs);
+            CTLineRef line = CTLineCreateWithAttributedString(as);
+            double tw = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
+            CGContextSetTextPosition(cg, (w - tw) * 0.5, h - (y + CTFontGetAscent(f)));
+            CTLineDraw(line, cg);
+            CFRelease(line); CFRelease(as); CFRelease(attrs); CFRelease(cf); CGColorRelease(col); CFRelease(f);
+        };
+        const float u = (float)h / 72.f, mid = (float)h / 2.f;
+        const std::string back = keys ? "[ESC] " : pad_xbox_prompts() ? "[MENU] " : "[START] ";
+        fill(0, mid - 9 * u, (float)w, mid + 9 * u, 14, 14, 14);
+        fill(0, mid - 9 * u, (float)w, mid - 9 * u + u / 3 + 1, 170, 24, 20);
+        const float sl = w * 0.5f - 14 * u, sr = w * 0.5f + 14 * u, st = mid - u * 0.5f, sb = mid + 3 * u;
+        if (state == 2) {
+            text(tr("LOADING"), mid - 7 * u, 4 * u, true, 225, 225, 220);
+            fill(sl, st, sr, sb, 34, 34, 32);
+            fill(sl, st, sl + (sr - sl) * std::min(std::max(done, 0.f), 1.f), sb, 170, 24, 20);
+            text(tr("SKIP"), mid, 2.5f * u, true, 150, 150, 146);
+            text(back + tr("BACK TO THE FILM"), mid + 5 * u, 1.75f * u, false, 170, 170, 165);
+        } else {
+            text(tr("PAUSED"), mid - 7 * u, 4 * u, true, 225, 225, 220);
+            fill(sl, st, sr, sb, 70, 70, 66);
+            fill(sl, st, sl + u * 0.5f, sb, 170, 24, 20);
+            text(tr("SKIP"), mid, 2.5f * u, true, 255, 255, 255);
+            text(std::string(keys ? "[ENTER] " : pad_xbox_prompts() ? "[A] " : "[X] ") + tr("SKIP") + "      " + back + tr("RESUME"), mid + 5 * u, 1.75f * u, false, 170, 170, 165);
+        }
+        CGContextRelease(cg);
+    }
+    CGColorSpaceRelease(cs);
+    for (size_t i = 3; i < out.size(); i += 4) out[i] = 255;
+    if (const char* e = getenv("KZ_PAUSE_OUT")) if (FILE* f = fopen((std::string(e) + (state == 2 ? "_loading" : "_paused")).c_str(), "wb")) { fwrite(&w, 4, 1, f); fwrite(&h, 4, 1, f); fwrite(out.data(), 1, out.size(), f); fclose(f); }
+    return out;
+#endif
 }
 // LOADING (state 2): the game runs on, so its frames come as always; each is replaced here, in the flip itself (backend_flip), by the menu,
 // as the idle tick must not end the passes of a running game. The picture is made again as the bar moves (every half second).

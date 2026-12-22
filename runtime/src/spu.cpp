@@ -1,9 +1,15 @@
 // SPU channels and MFC. Contract: docs/SPU.md. Design and known races: docs/SPURS.md.
 // DMA runs synchronously inside the command, so a tag group is complete unless one of its lists is stalled.
 #include "spu.h"
+#ifdef __APPLE__
+#include "macos/address_wait.h"
+#include <sys/mman.h>
+#include <thread>
+#else
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -14,7 +20,9 @@
 #include <map>
 #include <vector>
 #include "gcm.h"
+#ifdef _WIN32
 #pragma comment(lib, "synchronization.lib")
+#endif
 using namespace kz;
 
 enum : u32 { MFC_PUT = 0x20, MFC_GET = 0x40, MFC_BARRIER_FLAG = 1, MFC_FENCE = 2, MFC_LIST = 4,
@@ -33,6 +41,25 @@ void spu_die(SpuThread& t, const char* fmt, ...) {
              t.id, t.name, t.c.program ? t.c.program->name : "-", b, t.c.mfc.lsa, t.c.mfc.eah, t.c.mfc.eal, t.c.mfc.size, t.c.mfc.tag, regs);
 }
 void kz::spu_fatal(const SpuContext& c, uint32_t pc, const char* what) { spu_die(*(SpuThread*)c.user, "%s at %05X", what, pc); }
+#ifdef __APPLE__
+// Uncommitted guard regions surround the SPU local store.
+static void wake_line(std::atomic<u32>& w) { darwin::wake(&w); }
+SpuThread* spu_new(const char* name) {
+    auto* p = static_cast<u8*>(mmap(nullptr, kSpuLsSize + 0x20000, PROT_NONE,
+                                    MAP_PRIVATE | MAP_ANON, -1, 0));
+    if (p == MAP_FAILED || mprotect(p + 0x10000, kSpuLsSize, PROT_READ | PROT_WRITE))
+        kz_fatal(nullptr, "cannot allocate SPU local store");
+    auto* t = new SpuThread;
+    t->name = name;
+    t->ls = p + 0x10000;
+    spu_reset(*t);
+    return t;
+}
+void spu_delete(SpuThread* t) {
+    munmap(t->ls - 0x10000, kSpuLsSize + 0x20000);
+    delete t;
+}
+#else
 static LONG CALLBACK spu_fault(EXCEPTION_POINTERS* e) {
     auto& r = *e->ExceptionRecord;
     if (!tl_spu) return EXCEPTION_CONTINUE_SEARCH;
@@ -56,6 +83,7 @@ SpuThread* spu_new(const char* name) {
     t->ls = p + 0x10000; spu_reset(*t); return t;
 }
 void spu_delete(SpuThread* t) { VirtualFree(t->ls - 0x10000, 0, MEM_RELEASE); delete t; }
+#endif
 // Lines that SPUs sleep on. A DMA transfer into one wakes the sleeper; without this only conditional stores would.
 alignas(64) static std::atomic<u32> sleep_on[16];
 void spu_reset(SpuThread& t) {
@@ -64,7 +92,10 @@ void spu_reset(SpuThread& t) {
     t.stalled = t.stall_notify = 0; t.held.clear();
     t.ev_status = t.ev_mask = 0; t.dec_base = kz_timebase(); t.out_full = false; t.in_mbox.clear();
 }
+#ifdef _WIN32
 static const bool hooks = [] { res_wake = wake_line; res_yield = [] { SwitchToThread(); }; return true; }();
+
+#endif
 
 // ---- lines
 static __forceinline void copy128(void* d, const void* s) {
@@ -76,8 +107,14 @@ std::atomic<u64> spu_wait_stat[4];                           // sleeps, woken in
 static __forceinline void lines_written(u32 ea, u32 size) {
     // The stores must be visible before the sleepers are looked up. A fence here would cost 3% of all SPU time, as it waits for every pending store. Sleeping is
     // rare, so the sleeper pays: it makes all processors finish their stores after it has announced itself (line_sleep).
-    std::atomic_signal_fence(std::memory_order_seq_cst); u32 a = ea & ~127u, n = ea + size - a;
-    for (auto& s : sleep_on) if (u32 e = s.load(std::memory_order_relaxed); e && e - a < n) { auto& w = res_word(e); w.fetch_and(~kResWaiters); WakeByAddressAll(&w); }
+#ifdef __APPLE__
+    // Darwin uses a paired full fence instead of FlushProcessWriteBuffers.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+    u32 a = ea & ~127u, n = ea + size - a;
+    for (auto& s : sleep_on) if (u32 e = s.load(std::memory_order_relaxed); e && e - a < n) { auto& w = res_word(e); w.fetch_and(~kResWaiters); wake_line(w); }
 }
 void kz::spu_lines_written(uint32_t ea, uint32_t size) { lines_written(ea, size); }
 static __forceinline bool same128(const void* a, const void* b) {
@@ -89,7 +126,7 @@ u32 line_read(u32 ea, void* out) {
     auto& w = res_word(ea);
     for (;;) {
         u32 v = res_version(w);
-        std::atomic_signal_fence(std::memory_order_seq_cst); copy128(out, g_mem + (ea & ~127u)); std::atomic_signal_fence(std::memory_order_seq_cst);
+        std::atomic_signal_fence(std::memory_order_seq_cst); copy128(out, g_mem + (ea & ~127u)); std::atomic_thread_fence(std::memory_order_acquire);
         if (!((w.load(std::memory_order_acquire) ^ v) & ~kResWaiters)) return v;
     }
 }
@@ -98,7 +135,22 @@ u32 line_read(u32 ea, void* out) {
 // that a PUTLLC changes together never appearing one without the other (0x3BD660; test "handover").
 static void store_quad(u64* p, const u64* old, const u64* val) {
     alignas(16) long long cur[2] = { (long long)old[0], (long long)old[1] }; u64 next[2] = { val[0], val[1] };
-    while (!_InterlockedCompareExchange128((volatile long long*)p, (long long)next[1], (long long)next[0], cur)) for (int w = 0; w < 2; w++) {
+    auto replace = [&] {
+#ifdef __APPLE__
+        using Quad = unsigned __int128;
+        static_assert(__atomic_always_lock_free(sizeof(Quad), nullptr));
+        Quad expected, desired;
+        memcpy(&expected, cur, sizeof expected);
+        memcpy(&desired, next, sizeof desired);
+        bool ok = __atomic_compare_exchange_n(reinterpret_cast<Quad*>(p), &expected, desired,
+                                              false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        if (!ok) memcpy(cur, &expected, sizeof expected);
+        return ok;
+#else
+        return _InterlockedCompareExchange128((volatile long long*)p, (long long)next[1], (long long)next[0], cur);
+#endif
+    };
+    while (!replace()) for (int w = 0; w < 2; w++) {
         next[w] = 0;
         for (int i = 0; i < 64; i += 32) {
             u32 c = (u32)((u64)cur[w] >> i), o = (u32)(old[w] >> i), n = (u32)(val[w] >> i), r = n;
@@ -118,9 +170,19 @@ static bool res_lost(SpuThread& t) {
     return ((res_word(t.res_ea).load(std::memory_order_acquire) ^ t.res_ver) & ~kResWaiters) || !same128(g_mem + t.res_ea, t.res_data);
 }
 static void line_sleep(SpuThread& t, std::atomic<u32>& w, u32 want, u32 ms) { // want: the word as it must still be, with the waiter bit set
-    auto& s = sleep_on[sleep_slot()]; s.store(t.res_ea, std::memory_order_seq_cst); FlushProcessWriteBuffers(); // announced first, then checked: a write before this is seen here, a later one wakes
+    auto& s = sleep_on[sleep_slot()]; s.store(t.res_ea, std::memory_order_seq_cst);
+#ifdef __APPLE__
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#else
+    FlushProcessWriteBuffers();
+#endif
     if (!res_lost(t)) {
-        u64 t0 = kz_timebase(); bool woken = WaitOnAddress(&w, &want, 4, ms);
+        u64 t0 = kz_timebase();
+#ifdef __APPLE__
+        bool woken = darwin::wait_word(&w, w, want, u64(ms) * 1000);
+#else
+        bool woken = WaitOnAddress(&w, &want, 4, ms);
+#endif
         spu_wait_stat[0]++; spu_wait_stat[1] += woken; spu_wait_stat[3] += (u64)((kz_timebase() - t0) / 79.8);
         if (!woken && res_lost(t)) spu_wait_stat[2]++;
     }
@@ -241,7 +303,12 @@ static u32 wait_event(SpuThread& t) {
         if (n < 256) { for (int i = 0; i < 8; i++) _mm_pause(); continue; }   // about 50 us
         if (!t.res_ea) {
             if (!(t.ev_mask & SPU_EV_DEC)) spu_die(t, "waits for events %X but holds no reservation", t.ev_mask);
-            SwitchToThread(); continue;
+#ifdef __APPLE__
+            std::this_thread::yield();
+#else
+            SwitchToThread();
+#endif
+            continue;
         }
         // Conditional stores wake the sleeper at once. Plain stores and DMA are only seen when the time is up.
         auto& w = res_word(t.res_ea); u32 v = t.res_ver & ~kResWaiters, want = v | kResWaiters;

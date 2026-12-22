@@ -1,11 +1,19 @@
 // See counter.h. The look follows the game's menus: a dark, see-through panel with a short red bar at its top left, light condensed capitals
 // (Bahnschrift Condensed stands in for the game's own face), and grey labels.
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <wincodec.h>
+#elif defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <CoreText/CoreText.h>
+#include <chrono>
+#include <pthread.h>
+#endif
 #include "counter.h"
 #include "memory.h"
 #include "pipeline.h"
@@ -19,9 +27,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "windowscodecs.lib")
+#endif
 
 namespace rsx {
 static constexpr u32 RING = 1024; static std::atomic<u64> flips[RING]; static std::atomic<u32> flip_n{ 0 }; // flip times, ns
@@ -39,6 +49,7 @@ static void draw_panel(int mode, u32 lines) {
     if (newer && now - newer > 1000000000ull) fps = avg = 0; // standing still (a pause)
 
     const float u = std::max(lines, 360u) / 1080.f; const bool full = mode == 2; const u32 w = (u32)std::lround((full ? 236 : 132) * u), h = (u32)std::lround((full ? 104 : 50) * u);
+#ifdef _WIN32
     static Com<IWICImagingFactory> wic; static Com<ID2D1Factory> d2d; static Com<IDWriteFactory> dw; static Com<IDWriteTextFormat> big, label; static float made_for = 0;
     if (!wic.p) { CoInitializeEx(nullptr, COINIT_MULTITHREADED); CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic.put())); D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.put()); DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)dw.put()); }
     if (!wic.p || !d2d.p || !dw.p) return;
@@ -71,11 +82,57 @@ static void draw_panel(int mode, u32 lines) {
     }
     if (FAILED(rt->EndDraw())) return;
     Panel p; p.w = w; p.h = h; p.px.resize((size_t)w * h * 4); WICRect r{ 0, 0, (INT)w, (INT)h }; if (FAILED(bm->CopyPixels(&r, w * 4, (UINT)p.px.size(), p.px.data()))) return;
+#elif defined(__APPLE__)
+    Panel p; p.w = w; p.h = h; p.px.assign((size_t)w * h * 4, 0);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef cg = CGBitmapContextCreate(p.px.data(), w, h, 8, w * 4, cs, uint32_t(kCGBitmapByteOrder32Little) | uint32_t(kCGImageAlphaPremultipliedFirst));
+    if (!cg) { CGColorSpaceRelease(cs); return; }
+    auto set_rgb = [&](u32 rgb, float a) { CGContextSetRGBFillColor(cg, ((rgb >> 16) & 255) / 255.0, ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, a); };
+    auto box = [&](float x0, float y0, float x1, float y1, u32 rgb, float a) { set_rgb(rgb, a); CGContextFillRect(cg, CGRectMake(x0, h - y1, x1 - x0, y1 - y0)); };
+    CTFontRef big = CTFontCreateWithName(CFSTR("HelveticaNeue-CondensedBold"), 30 * u, nullptr);
+    CTFontRef label = CTFontCreateWithName(CFSTR("HelveticaNeue-Bold"), 12 * u, nullptr);
+    auto text = [&](const std::string& s, CTFontRef f, float x, float y, float x1, u32 rgb, bool right) {
+        CGFloat comps[4] = { ((rgb >> 16) & 255) / 255.0, ((rgb >> 8) & 255) / 255.0, (rgb & 255) / 255.0, 1.0 };
+        CGColorRef col = CGColorCreate(cs, comps);
+        CFStringRef cf = CFStringCreateWithCString(nullptr, s.c_str(), kCFStringEncodingUTF8);
+        const void* keys[] = { kCTFontAttributeName, kCTForegroundColorAttributeName };
+        const void* vals[] = { f, col };
+        CFDictionaryRef attrs = CFDictionaryCreate(nullptr, keys, vals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        CFAttributedStringRef as = CFAttributedStringCreate(nullptr, cf, attrs);
+        CTLineRef line = CTLineCreateWithAttributedString(as);
+        double tw = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
+        double ascent = CTFontGetAscent(f);
+        CGContextSetTextPosition(cg, right ? x1 - tw : x, h - (y + ascent));
+        CTLineDraw(line, cg);
+        CFRelease(line); CFRelease(as); CFRelease(attrs); CFRelease(cf); CGColorRelease(col);
+    };
+    auto num = [](double v, int digits) { char t[32]; snprintf(t, sizeof t, "%.*f", digits, v); return std::string(t); };
+    const u32 WHITE = 0xE8E8E2, GREY = 0x96968F, RED = 0xB21C16;
+    box(0, 0, (float)w, (float)h, 0x0A0B0C, 0.62f); box(0, 0, 40 * u, 2.5f * u, RED, 1); box(0, 2.5f * u, (float)w, 3.5f * u, 0x5A5A55, 0.35f);
+    text(fps ? num(fps, 0) : "--", big, 6 * u, 8 * u, 74 * u, WHITE, true);
+    text("FPS", label, 80 * u, 11 * u, 130 * u, GREY, false);
+    text(avg ? num(avg, 1) + " MS" : "-- MS", label, 80 * u, 27 * u, 130 * u, WHITE, false);
+    if (full) {
+        text("1% LOW", label, 136 * u, 11 * u, 188 * u, GREY, false); text(low ? num(low, 0) : "--", label, 180 * u, 11 * u, 228 * u, WHITE, true);
+        text("MAX", label, 136 * u, 27 * u, 188 * u, GREY, false); text(worst ? num(worst, 1) + " MS" : "--", label, 170 * u, 27 * u, 228 * u, WHITE, true);
+        const float gx0 = 8 * u, gx1 = w - 8 * u, gy0 = 52 * u, gy1 = h - 8 * u; box(gx0, gy0, gx1, gy1, 0x000000, 0.35f); box(gx0, gy0 + (gy1 - gy0) / 2 - 0.5f * u, gx1, gy0 + (gy1 - gy0) / 2 + 0.5f * u, 0x5A5A55, 0.6f);
+        const float bar = 2 * u; const u32 bars = (u32)((gx1 - gx0) / bar); const double top = std::max(2 * med, 1.0);
+        for (u32 k = 0; k < bars && k < ms.size(); k++) { const double m = ms[k]; const float x1 = gx1 - k * bar, hgt = (float)std::min(m / top, 1.0) * (gy1 - gy0); const bool spike = m > 1.5 * med; box(x1 - bar + 0.5f * u, gy1 - hgt, x1, gy1, spike ? RED : 0xCDCDC8, spike ? 1.f : 0.8f); }
+    }
+    CFRelease(big); CFRelease(label); CGContextRelease(cg); CGColorSpaceRelease(cs);
+#endif
     std::lock_guard g(panel_lock); p.serial = panel.serial + 1; panel = std::move(p);
 }
 static void painter() {
+#ifdef _WIN32
     SetThreadDescription(GetCurrentThread(), L"fps counter"); SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for (;;) { const int mode = port_settings().counter; const u32 lines = present_height.load(); if (mode && lines) draw_panel(mode, lines); Sleep(mode ? 250 : 500); }
+#else
+#ifdef __APPLE__
+    pthread_setname_np("fps counter"); pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+    for (;;) { const int mode = port_settings().counter; const u32 lines = present_height.load(); if (mode && lines) draw_panel(mode, lines); std::this_thread::sleep_for(std::chrono::milliseconds(mode ? 250 : 500)); }
+#endif
 }
 void counter_present(Present& p) {
     const u64 now = gcm_time_ns(); const u32 k = flip_n.load(std::memory_order_relaxed); flips[k % RING].store(now, std::memory_order_relaxed); flip_n.store(k + 1, std::memory_order_release);

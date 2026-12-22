@@ -1,4 +1,4 @@
-"""Builds the SPU recompiler tests. usage: gen_tests.py <EBOOT.elf> <output dir> [--break NAME]
+"""Builds the SPU recompiler tests. usage: gen_tests.py <EBOOT.elf|--synthetic-only> <output dir> [--break NAME]
 
 Writes two synthetic programs (recompiled through the normal path), semantics.bin (hand-derived and
 random vectors, expected values from cases.py and model.py) and diff.bin (functions of the real programs
@@ -268,6 +268,8 @@ if __name__ == '__main__':
     f1, tested = semantics(outdir, broken)
     f2 = control(outdir)
     open(os.path.join(outdir, 'files.cmake'), 'w').write("set(TEST_PROGRAMS\n" + "".join(f"  {f}\n" for f in f1 + f2) + ")\n")
+    if eboot == '--synthetic-only':
+        sys.exit(0)
     # every instruction in the shipped programs must be covered by a hand-derived case or a control test
     ctl = {'lqd', 'stqd', 'lqx', 'stqx', 'lqa', 'stqa', 'lqr', 'stqr', 'br', 'bra', 'brsl', 'brasl', 'bi', 'bisl', 'brz', 'brnz', 'brhz',
            'brhnz', 'biz', 'binz', 'bihz', 'bihnz', 'stop', 'heqi', 'rdch', 'wrch', 'rchcnt', 'nop', 'lnop', 'hbr', 'hbra', 'hbrr', 'fscrwr', 'fscrrd', 'sync', 'dsync'}

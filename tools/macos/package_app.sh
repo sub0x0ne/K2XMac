@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Packages a self-contained K2XMac.app bundle and release zip for Apple Silicon (arm64).
+# Usage: tools/macos/package_app.sh [build_dir] [out_dir] [version]
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+BUILD_DIR="${1:-$ROOT/build/gpu-arm64}"
+OUT_DIR="${2:-$ROOT/build/dist}"
+VERSION="${3:-1.0}"
+
+EXE="$BUILD_DIR/kz_headless"
+PPURECOMP="$BUILD_DIR/ppurecomp"
+MOLTENVK="${KZ_MOLTENVK_DYLIB:-$ROOT/build/mvk/lib/libMoltenVK.dylib}"
+ICON_PNG="$ROOT/runtime/res/k2xpc_1024.png"
+
+for req in "$EXE" "$PPURECOMP" "$MOLTENVK" "$ICON_PNG"; do
+  if [[ ! -f "$req" ]]; then
+    echo "error: required file not found: $req" >&2
+    exit 1
+  fi
+done
+
+APP="$OUT_DIR/K2XMac.app"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
+
+cp "$EXE" "$APP/Contents/MacOS/K2XMac"
+cp "$PPURECOMP" "$APP/Contents/MacOS/ppurecomp"
+chmod +x "$APP/Contents/MacOS/K2XMac" "$APP/Contents/MacOS/ppurecomp"
+cp "$MOLTENVK" "$APP/Contents/Frameworks/libMoltenVK.dylib"
+
+# Copy non-proprietary helper files needed for building user game modules & shader caches.
+cp "$ROOT/tools/ppurecomp/hooks_mac.txt" "$APP/Contents/Resources/hooks_mac.txt"
+cp "$ROOT/runtime/game/shaders/pipelines.k2x" "$APP/Contents/Resources/pipelines.k2x"
+
+# Relocate RPATHs so K2XMac loads the bundled libMoltenVK.dylib from anywhere on disk.
+while IFS= read -r rpath; do
+  [[ -n "$rpath" ]] && install_name_tool -delete_rpath "$rpath" "$APP/Contents/MacOS/K2XMac"
+done < <(otool -l "$APP/Contents/MacOS/K2XMac" | awk '/LC_RPATH/{f=1} f && /path /{print $2; f=0}')
+install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/K2XMac"
+
+# Build AppIcon.icns from the 1024x1024 PNG (pure PNG-in-ICNS chunks; no iconservices XPC needed).
+ICON_TMP="$OUT_DIR/.icon_tmp"
+rm -rf "$ICON_TMP"
+mkdir -p "$ICON_TMP"
+for sz in 16 32 64 128 256 512 1024; do
+  sips -s format png -z "$sz" "$sz" "$ICON_PNG" --out "$ICON_TMP/${sz}.png" >/dev/null
+done
+python3 - "$ICON_TMP" "$APP/Contents/Resources/AppIcon.icns" <<'PY'
+import os, struct, sys
+src, dst = sys.argv[1], sys.argv[2]
+entries = [
+    (b'icp4', 16), (b'icp5', 32), (b'ic11', 32), (b'icp6', 64), (b'ic12', 64),
+    (b'ic07', 128), (b'ic13', 256), (b'ic08', 256), (b'ic14', 512), (b'ic09', 512), (b'ic10', 1024),
+]
+chunks = []
+for tag, sz in entries:
+    data = open(os.path.join(src, f'{sz}.png'), 'rb').read()
+    chunks.append(tag + struct.pack('>I', len(data) + 8) + data)
+body = b''.join(chunks)
+with open(dst, 'wb') as f:
+    f.write(b'icns' + struct.pack('>I', len(body) + 8) + body)
+PY
+rm -rf "$ICON_TMP"
+
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Killzone 2 (K2XMac)</string>
+  <key>CFBundleExecutable</key>
+  <string>K2XMac</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.k2xmac.K2XMac</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>K2XMac</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${VERSION}</string>
+  <key>CFBundleVersion</key>
+  <string>${VERSION}.0</string>
+  <key>GCSupportsControllerUserInteraction</key>
+  <true/>
+  <key>LSArchitecturePriority</key>
+  <array>
+    <string>arm64</string>
+  </array>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <false/>
+</dict>
+</plist>
+EOF
+
+# Ad-hoc sign nested binaries first, then the bundle.
+codesign --force --sign - "$APP/Contents/Frameworks/libMoltenVK.dylib"
+codesign --force --sign - "$APP/Contents/MacOS/ppurecomp"
+codesign --force --sign - "$APP/Contents/MacOS/K2XMac"
+codesign --force --deep --sign - "$APP"
+
+# Verify zero non-system / build-machine library or RPATH leaks.
+echo "=== Verifying K2XMac.app ==="
+otool -L "$APP/Contents/MacOS/K2XMac"
+otool -l "$APP/Contents/MacOS/K2XMac" | grep -A 2 LC_RPATH
+if otool -L "$APP/Contents/MacOS/K2XMac" "$APP/Contents/Frameworks/libMoltenVK.dylib" | grep -E '/Users/|/opt/homebrew/|/usr/local/'; then
+  echo "error: non-portable library path found!" >&2
+  exit 1
+fi
+codesign --verify --deep --strict "$APP"
+
+ZIP="$OUT_DIR/K2XMac-${VERSION}-arm64.zip"
+rm -f "$ZIP"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+ls -lh "$ZIP"
+echo "Packaged: $APP"
+echo "Archive:  $ZIP"

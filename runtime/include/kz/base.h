@@ -7,15 +7,33 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#if defined(__APPLE__) && defined(__aarch64__)
+#define SIMDE_ENABLE_NATIVE_ALIASES
+#include <simde/x86/avx2.h>
+#include <simde/x86/fma.h>
+#define _MM_ROUND_NEAREST SIMDE_MM_ROUND_NEAREST
+#define _MM_ROUND_TOWARD_ZERO SIMDE_MM_ROUND_TOWARD_ZERO
+#define _MM_ROUND_UP SIMDE_MM_ROUND_UP
+#define _MM_ROUND_DOWN SIMDE_MM_ROUND_DOWN
+#include "arm_fp.h"
+#else
 #include <immintrin.h>
+#endif
 
 // The runtime's functions the game code calls: exported by the exe, imported by the game module
-#if defined(KZ_GAME_DLL)
+#if defined(__APPLE__)
+#define KZ_RT __attribute__((visibility("default")))
+#elif defined(KZ_GAME_DLL)
 #define KZ_RT __declspec(dllimport)
 #elif defined(KZ_RUNTIME)
 #define KZ_RT __declspec(dllexport)
 #else
 #define KZ_RT
+#endif
+#if defined(__APPLE__) && defined(KZ_GAME_DLL)
+#define PPU_ORIG(name) extern "C" __attribute__((visibility("default"))) void name(PPUContext& ctx, u8* base)
+#else
+#define PPU_ORIG(name) PPU_FUNC(name)
 #endif
 
 #if __has_include(<setjmp.h>)

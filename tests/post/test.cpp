@@ -23,6 +23,10 @@ static void compare(const std::string& name, const std::vector<u8>& got, const u
     if (verbose || one.far) printf("  %d.%02d %-18s off %6.3f%%  by more than 1: %llu  worst %u at x %u y %u channel %u: %u, should be %u\n", file, index, name.c_str(), 100.0 * one.off / one.parts, one.far, one.worst, at / (wide ? 8 : 4) % w, at / (wide ? 8 : 4) / w, wide ? at % 8 / 2 : at % 4, wide ? got[at] << 8 | got[at + 1] : got[at], wide ? want[at] << 8 | want[at + 1] : want[at]);
     s.parts += one.parts; s.off += one.off; s.far += one.far; s.high += one.high; s.worst = std::max(s.worst, one.worst);
 }
+#ifndef _WIN32
+#define _fseeki64 fseeko
+#define _ftelli64 ftello
+#endif
 int main(int argc, char** argv) {
     host_init(); VulkanOptions o; o.window = false; o.load_programs = false; o.validate = true; backend_start(o); int files = 0, refused = 0;
     for (int a = 1; a < argc; a++) {

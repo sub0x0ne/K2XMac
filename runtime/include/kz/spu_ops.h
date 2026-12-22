@@ -11,6 +11,11 @@
 #endif
 
 #define SPUOP static __forceinline
+#if defined(__aarch64__)
+#define KZ_VECTORCALL
+#else
+#define KZ_VECTORCALL __vectorcall
+#endif
 
 namespace kz::spu {
 using V = SpuVec;
@@ -145,10 +150,10 @@ SPUOP V rot(V a, V b) {
     V n = _mm_and_si128(b, s32(31));
     return _mm_or_si128(_mm_sllv_epi32(a, n), _mm_srlv_epi32(a, _mm_sub_epi32(s32(32), n)));
 }
-SPUOP V shli(V a, int32_t n) { n &= 63; return n > 31 ? _mm_setzero_si128() : _mm_slli_epi32(a, n); }
-SPUOP V rotmi(V a, int32_t n) { n = -n & 63; return n > 31 ? _mm_setzero_si128() : _mm_srli_epi32(a, n); }
+SPUOP V shli(V a, int32_t n) { n &= 63; return n > 31 ? _mm_setzero_si128() : _mm_sll_epi32(a, _mm_cvtsi32_si128(n)); }
+SPUOP V rotmi(V a, int32_t n) { n = -n & 63; return n > 31 ? _mm_setzero_si128() : _mm_srl_epi32(a, _mm_cvtsi32_si128(n)); }
 SPUOP V rotmai(V a, int32_t n) { n = -n & 63; return _mm_srai_epi32(a, n > 31 ? 31 : n); }
-SPUOP V roti(V a, int32_t n) { n &= 31; return n ? _mm_or_si128(_mm_slli_epi32(a, n), _mm_srli_epi32(a, 32 - n)) : a; }
+SPUOP V roti(V a, int32_t n) { n &= 31; return n ? _mm_or_si128(_mm_sll_epi32(a, _mm_cvtsi32_si128(n)), _mm_srl_epi32(a, _mm_cvtsi32_si128(32 - n))) : a; }
 SPUOP V hi16() { return s32((int)0xffff0000); }
 SPUOP V nlo(V n, int m) { return _mm_and_si128(n, s32(m)); }
 SPUOP V nhi(V n, int m) { return _mm_and_si128(_mm_srli_epi32(n, 16), s32(m)); }
@@ -168,10 +173,10 @@ SPUOP V roth(V a, V b) {
     V h = _mm_shufflehi_epi16(_mm_shufflelo_epi16(a, _MM_SHUFFLE(3, 3, 1, 1)), _MM_SHUFFLE(3, 3, 1, 1));
     return _mm_blend_epi16(_mm_srli_epi32(_mm_sllv_epi32(l, nlo(b, 15)), 16), _mm_sllv_epi32(h, nhi(b, 15)), 0xaa);
 }
-SPUOP V shlhi(V a, int32_t n) { n &= 31; return n > 15 ? _mm_setzero_si128() : _mm_slli_epi16(a, n); }
-SPUOP V rothmi(V a, int32_t n) { n = -n & 31; return n > 15 ? _mm_setzero_si128() : _mm_srli_epi16(a, n); }
+SPUOP V shlhi(V a, int32_t n) { n &= 31; return n > 15 ? _mm_setzero_si128() : _mm_sll_epi16(a, _mm_cvtsi32_si128(n)); }
+SPUOP V rothmi(V a, int32_t n) { n = -n & 31; return n > 15 ? _mm_setzero_si128() : _mm_srl_epi16(a, _mm_cvtsi32_si128(n)); }
 SPUOP V rotmahi(V a, int32_t n) { n = -n & 31; return _mm_srai_epi16(a, n > 15 ? 15 : n); }
-SPUOP V rothi(V a, int32_t n) { n &= 15; return n ? _mm_or_si128(_mm_slli_epi16(a, n), _mm_srli_epi16(a, 16 - n)) : a; }
+SPUOP V rothi(V a, int32_t n) { n &= 15; return n ? _mm_or_si128(_mm_sll_epi16(a, _mm_cvtsi32_si128(n)), _mm_srl_epi16(a, _mm_cvtsi32_si128(16 - n))) : a; }
 
 // ---- shifts and rotates (quadword)
 alignas(64) inline constexpr uint8_t kRotTab[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
@@ -324,7 +329,7 @@ __forceinline inline __m256d ext_to_double4(V x) {
     const __m256i mag = _mm256_add_epi64(_mm256_slli_epi64(_mm256_and_si256(w, _mm256_set1_epi64x(0x7fffffff)), 29), _mm256_set1_epi64x(896ll << 52));
     return _mm256_castsi256_pd(_mm256_or_si256(_mm256_andnot_si256(e0, mag), _mm256_slli_epi64(_mm256_srli_epi64(w, 31), 63)));
 }
-__declspec(noinline) inline V __vectorcall ext_fma(V a, V b, V c) {
+__declspec(noinline) inline V KZ_VECTORCALL ext_fma(V a, V b, V c) {
     // A factor that is zero, or denormal and so zero to the SPU, makes the product +0 whatever the other factor is; such lanes are common, an SPU number beyond the
     // host's range times zero (depth of field). With the other factor cleared as well the host computes them exactly, and the full form below is left for the rest.
     const V z = _mm_or_si128(_mm_cmpeq_epi32(_mm_and_si128(a, s32(0x7f800000)), _mm_setzero_si128()), _mm_cmpeq_epi32(_mm_and_si128(b, s32(0x7f800000)), _mm_setzero_si128()));
@@ -469,7 +474,7 @@ SPUOP V fi(V a, V b) {
 // The usual pairs fi(a, frest(a)) and fi(a, frsqest(a)), which spurecomp.py recognises. The console's result is good to about 12 bits, and which 12 is
 // not known; a division is faster than imitating the steps with our own table, and the same on every processor. The results for zero (and denormals) and
 // for values whose result is too small are those of the two steps.
-__declspec(noinline) inline V __vectorcall rsqrt_steps(V a) { return fi(a, frsqest(a)); }
+__declspec(noinline) inline V KZ_VECTORCALL rsqrt_steps(V a) { return fi(a, frsqest(a)); }
 SPUOP V recip(V a) {
     V m = mag(a), zero = _mm_cmpgt_epi32(s32(0x00800000), m), huge = _mm_cmpgt_epi32(m, s32(0x7e7fffff)), sign = _mm_and_si128(a, s32(INT32_MIN));
     V r = i(_mm_div_ps(_mm_set1_ps(1.0f), f(_mm_blendv_epi8(a, fone(), zero))));
@@ -487,6 +492,9 @@ SPUOP V rsqrt(V a) { // of the magnitude
 // statement, which keeps the compiler from moving other float code across the switch.
 SPUOP V dp_nan(__m128d r, V qnan) { return _mm_castpd_si128(_mm_blendv_pd(r, _mm_castsi128_pd(qnan), _mm_cmpunord_pd(r, r))); }
 SPUOP V qnan64() { return _mm_set1_epi64x(0x7ff8000000000000ll); }
+#if defined(__APPLE__) && defined(__aarch64__)
+#include "arm_spu_dp.h"
+#else
 #define KZ_DP(insn, ...) \
     const uint32_t sp = kSpuMxcsr; \
     __asm__ volatile("vldmxcsr %[dp]\n\t" insn "\n\tvldmxcsr %[sp]" __VA_ARGS__, [dp] "m"(c.dp_csr), [sp] "m"(sp))
@@ -500,11 +508,13 @@ SPUOP __m128d dp_fma(const SpuContext& c, V a, V b, V t) { __m128d r = _mm_casts
     KZ_DP("vfmadd231pd %[b], %[a], %[r]", : [r] "+&x"(r) : [a] "x"(a), [b] "x"(b)); return r; }
 SPUOP __m128d dp_fms(const SpuContext& c, V a, V b, V t) { __m128d r = _mm_castsi128_pd(t);
     KZ_DP("vfmsub231pd %[b], %[a], %[r]", : [r] "+&x"(r) : [a] "x"(a), [b] "x"(b)); return r; }
+#endif
 SPUOP V dfma(const SpuContext& c, V a, V b, V t) { return dp_nan(dp_fma(c, a, b, t), qnan64()); }
 SPUOP V dfms(const SpuContext& c, V a, V b, V t) { return dp_nan(dp_fms(c, a, b, t), qnan64()); }
 SPUOP __m128d dneg(__m128d r) { return _mm_xor_pd(r, _mm_castsi128_pd(_mm_set1_epi64x(INT64_MIN))); }
 SPUOP V dfnma(const SpuContext& c, V a, V b, V t) { return dp_nan(dneg(dp_fma(c, a, b, t)), qnan64()); }
 SPUOP V dfnms(const SpuContext& c, V a, V b, V t) { return dp_nan(dneg(dp_fms(c, a, b, t)), qnan64()); }
+#if !(defined(__APPLE__) && defined(__aarch64__))
 SPUOP V fesd(const SpuContext& c, V a) { __m128d r; V x = _mm_shuffle_epi32(a, _MM_SHUFFLE(0, 0, 3, 1));
     KZ_DP("vcvtps2pd %[x], %[r]", : [r] "=&x"(r) : [x] "x"(x)); return dp_nan(r, qnan64()); }
 SPUOP V frds(const SpuContext& c, V a) { __m128 r;
@@ -512,6 +522,7 @@ SPUOP V frds(const SpuContext& c, V a) { __m128 r;
     r = _mm_blendv_ps(r, f(s32(0x7fc00000)), _mm_cmpunord_ps(r, r));
     return _mm_slli_epi64(_mm_cvtepu32_epi64(i(r)), 32); }
 #undef KZ_DP
+#endif
 SPUOP V dabs(V a) { return _mm_and_si128(a, _mm_set1_epi64x(INT64_MAX)); }
 SPUOP V dfcgt(V a, V b) { return _mm_castpd_si128(_mm_cmpgt_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b))); }
 SPUOP V dfceq(V a, V b) { return _mm_castpd_si128(_mm_cmpeq_pd(_mm_castsi128_pd(a), _mm_castsi128_pd(b))); }
@@ -548,3 +559,4 @@ SPUOP void wrch(SpuContext& c, uint32_t ch, V v) {
     }
 }
 }  // namespace kz::spu
+#undef KZ_VECTORCALL

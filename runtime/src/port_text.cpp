@@ -10,9 +10,15 @@
 #include <mutex>
 #include <set>
 #include <vector>
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <strings.h>
+#define _stricmp strcasecmp
+#define _strnicmp strncasecmp
+#endif
 
 static const char* const table[] = {
     // ---- the menus
@@ -166,8 +172,33 @@ const char* tr(const char* english, int lang) {
     if (lang < 0) lang = now; auto& t = texts(); auto i = t.find(english); if (i != t.end()) return i->second[lang].c_str();
     static std::mutex m; static std::set<std::string> said; std::lock_guard g(m); if (said.insert(english).second) kz_log("texts: \"%s\" has no translation", english); return english;
 }
+#ifdef _WIN32
 std::wstring text_wide(const char* s) { const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0); std::wstring w(n > 0 ? n - 1 : 0, L'\0'); if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n); return w; }
 std::string text_utf8(const std::wstring& w) { const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr); std::string s(n, '\0'); if (n) WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr); return s; }
+#else
+std::wstring text_wide(const char* s) {
+    std::wstring w; if (!s) return w;
+    for (const u8* p = (const u8*)s; *p;) {
+        u32 cp = *p++;
+        if ((cp & 0xE0) == 0xC0 && p[0]) { cp = ((cp & 0x1F) << 6) | (*p++ & 0x3F); }
+        else if ((cp & 0xF0) == 0xE0 && p[0] && p[1]) { cp = ((cp & 0x0F) << 12) | ((p[0] & 0x3F) << 6) | (p[1] & 0x3F); p += 2; }
+        else if ((cp & 0xF8) == 0xF0 && p[0] && p[1] && p[2]) { cp = ((cp & 0x07) << 18) | ((p[0] & 0x3F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); p += 3; }
+        w.push_back((wchar_t)cp);
+    }
+    return w;
+}
+std::string text_utf8(const std::wstring& w) {
+    std::string s;
+    for (wchar_t ch : w) {
+        u32 cp = (u32)ch;
+        if (cp < 0x80) s.push_back((char)cp);
+        else if (cp < 0x800) { s.push_back((char)(0xC0 | (cp >> 6))); s.push_back((char)(0x80 | (cp & 0x3F))); }
+        else if (cp < 0x10000) { s.push_back((char)(0xE0 | (cp >> 12))); s.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); s.push_back((char)(0x80 | (cp & 0x3F))); }
+        else { s.push_back((char)(0xF0 | (cp >> 18))); s.push_back((char)(0x80 | ((cp >> 12) & 0x3F))); s.push_back((char)(0x80 | ((cp >> 6) & 0x3F))); s.push_back((char)(0x80 | (cp & 0x3F))); }
+    }
+    return s;
+}
+#endif
 
 // ---- hints
 // Hints that speak of the wireless controller, said for what is in use: keyboard and mouse (both mouse buttons, then circles), or an Xbox controller (no motion sensors: LB and RB held, then the left stick; input.cpp).

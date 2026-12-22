@@ -11,6 +11,10 @@
 using namespace rsx;
 namespace rsx { extern std::string kz_shot_now; extern bool kz_shot_more; }
 static void shot(u32 ea, u32 pitch, u32 w, u32 h, const std::string& name) { TexDesc d; d.ea = ea; d.pitch = pitch; d.w = (u16)w; d.h = (u16)h; d.fmt = 0x85; d.linear = 1; image_to_bmp(texture_get(d), name.c_str()); }
+#ifndef _WIN32
+#define _fseeki64 fseeko
+#define _ftelli64 ftello
+#endif
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: rsxreplay FILE [--window] [--validate] [--loop N] [--shot PREFIX] [--height LINES] [--surface EA,PITCH,W,H] [--until DRAW]\n"); return 2; }
     VulkanOptions o; o.window = false; int loops = 1; std::string prefix; u32 sf[4]{}; u32 until = ~0u; std::vector<std::pair<u32, std::string>> seeds; // --seed HEXEA,FILE: raw bytes put in guest memory before the replay, e.g. a surface as the live game had it

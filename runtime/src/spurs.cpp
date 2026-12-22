@@ -5,11 +5,15 @@
 #include "spurs.h"
 #include "cpus.h"
 #include "gcm.h"
+#ifdef __APPLE__
+#include "macos/spurs_host.h"
+#else
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <process.h>
 #include <timeapi.h>
+#endif
 #include <algorithm>
 #include <vector>
 #include <string>
@@ -18,8 +22,19 @@
 #include <cstring>
 #include <cwchar>
 #include <thread>
+#ifdef __APPLE__
+#define CALLBACK
+#else
 #pragma comment(lib, "synchronization.lib")
 #pragma comment(lib, "winmm.lib")
+namespace spurs_host {
+inline void destroy(void* fiber) { DeleteFiber(fiber); }
+inline void suspend(Task& t) { SwitchToFiber(t.on->fiber); }
+inline void resume(Task& t) { SwitchToFiber(t.fiber); }
+inline u32 worker_label(Worker& w) { return w.index | GetCurrentProcessorNumber() << 16; }
+inline void join(Worker& w) { WaitForSingleObject(w.thread, INFINITE); CloseHandle(w.thread); }
+}
+#endif
 using namespace kz;
 
 static const bool job_stats = getenv("KZ_JOBSTATS") != nullptr, jobs_on = job_stats || getenv("KZ_TIMELINE");
@@ -36,13 +51,13 @@ void kick(Inst& in, u32 n, u32 groups) {
     for (u32 g = 0; g < GROUPS; g++) if (groups >> g & 1) {
         auto& b = in.bells[g];
         b.epoch.fetch_add(1); u32 s = b.sleepers.load(), k = n; if (!s) continue;
-        if (k >= s) WakeByAddressAll(&b.epoch); else while (k--) WakeByAddressSingle(&b.epoch);
+        if (k >= s) b.epoch.notify_all(); else while (k--) b.epoch.notify_one();
     }
 }
 static void finish_shutdown(Inst& in, u32 wid) { // lock held
     auto& w = in.w[wid]; if (w.state != ST_SHUTTING_DOWN || w.cont) return;
     w.state = ST_REMOVABLE; st8(P(in.ea + S_STATE + wid), ST_REMOVABLE);
-    if (w.ts) for (auto& t : w.ts->tasks) if (t) { DeleteFiber(t->fiber); spu_delete(t->spu); delete t; t = nullptr; }
+    if (w.ts) for (auto& t : w.ts->tasks) if (t) { spurs_host::destroy(t->fiber); spu_delete(t->spu); delete t; t = nullptr; }
     in.changed.notify_all();
 }
 static void shut_down(Inst& in, u32 wid) { // lock held
@@ -161,8 +176,8 @@ static u32 policy_ext(SpuThread& s, u32 target) {
     if (!me.job || target - base >= me.job->mem_size) spu_die(s, "branch to %05X, which belongs to no known module (job module at %05X)", target, base);
     s.name = me.job->name; me.in->jobs++; if (trace) kz_log("SPU %08X.%u workload %d: job %s", me.in->ea, me.index, me.wid, s.name);
      static const u32 dbg_post = getenv("KZ_DBG_POST") ? atoi(getenv("KZ_DBG_POST")) : 0; extern thread_local std::string* dbg_dma; std::string dbg_text; const bool dbg = dbg_post && gcm_flips() >= dbg_post && gcm_flips() < dbg_post + 3 && me.job->name[0] == 'w' && atoi(me.job->name + 3) >= 6 && atoi(me.job->name + 3) <= 22;
-     if (dbg) { char b[64]; snprintf(b, sizeof b, "POST flip %u spu %u %s r3 %X:", gcm_flips(), me.index, me.job->name, spu_word0(c.r[3])); dbg_text = b; const u32 cx = spu_word0(c.r[3]) & kSpuLsMask; for (u32 i = 0; i < 0x40; i += 4) { snprintf(b, sizeof b, " %08X", ls32(s, cx + i)); dbg_text += b; } const u32 u = ls32(s, cx + 0x20) & kSpuLsMask; dbg_text += " USER"; for (u32 i = 0; i < 0x100; i += 4) { snprintf(b, sizeof b, " %08X", ls32(s, u + i)); dbg_text += b; } dbg_text += " DMA"; c.mem = nullptr; dbg_dma = &dbg_text; }
-     const SpuProgram* ran = me.job; u32 r = spu_run(c, *me.job, base, target, ret); if (dbg) { dbg_dma = nullptr; c.mem = g_mem; static FILE* const f = fopen("build/runs/post.txt", "w"); dbg_text += "\n"; fwrite(dbg_text.data(), 1, dbg_text.size(), f); fflush(f); } s.name = pm.name; if (jobs_on) { u64 n = gcm_time_ns() - t0; if (job_stats) job_count(ran->name, n); timeline(ran->name, me.index | GetCurrentProcessorNumber() << 16, (u32)n); } return r;
+     if (dbg) { char b[64]; snprintf(b, sizeof b, "POST flip %llu spu %u %s r3 %X:", gcm_flips(), me.index, me.job->name, spu_word0(c.r[3])); dbg_text = b; const u32 cx = spu_word0(c.r[3]) & kSpuLsMask; for (u32 i = 0; i < 0x40; i += 4) { snprintf(b, sizeof b, " %08X", ls32(s, cx + i)); dbg_text += b; } const u32 u = ls32(s, cx + 0x20) & kSpuLsMask; dbg_text += " USER"; for (u32 i = 0; i < 0x100; i += 4) { snprintf(b, sizeof b, " %08X", ls32(s, u + i)); dbg_text += b; } dbg_text += " DMA"; c.mem = nullptr; dbg_dma = &dbg_text; }
+     const SpuProgram* ran = me.job; u32 r = spu_run(c, *me.job, base, target, ret); if (dbg) { dbg_dma = nullptr; c.mem = g_mem; static FILE* const f = fopen("build/runs/post.txt", "w"); dbg_text += "\n"; fwrite(dbg_text.data(), 1, dbg_text.size(), f); fflush(f); } s.name = pm.name; if (jobs_on) { u64 n = gcm_time_ns() - t0; if (job_stats) job_count(ran->name, n); timeline(ran->name, spurs_host::worker_label(me), (u32)n); } return r;
 }
 static void run_policy(Worker& me, u32 wid) {
     SpuThread& s = *me.spu; Workload& w = me.in->w[wid];
@@ -193,7 +208,7 @@ static u32 task_ext(SpuThread& s, u32 target) {
     case 1: case 2:                                          // yield, wait for a signal
         if (!me.in->w[ls32(s, LS_WKL + 12)].ts->tasks[id]) spu_die(s, "a task without context save area cannot wait");
         // The task may only become visible as waiting once its stack is no longer in use, so the worker does that part.
-        me.after = what == 1 ? A_YIELD : A_WAIT; { u32 csr = _mm_getcsr(); SwitchToFiber(me.fiber); _mm_setcsr(csr); }
+        me.after = what == 1 ? A_YIELD : A_WAIT; { u32 csr = _mm_getcsr(); spurs_host::suspend(*me.in->w[ls32(s, LS_WKL + 12)].ts->tasks[id]); _mm_setcsr(csr); }
         c.r[3] = spu_pref(0); return ret;
     case 3: { // poll: bit 0 = another task of this set can run, bit 1 = another workload should run
         u32 r = any(runnable_tasks(P(ea))) ? 1 : 0; if (poll_workload(me) != (u32)me.wid) r |= 2;
@@ -223,7 +238,7 @@ static void task_load(SpuThread& s, Worker& me, u32 wid, Taskset& ts, u32 id, u3
 }
 static void CALLBACK task_fiber(void* p) {
     Task& t = *(Task*)p; spu_run(t.spu->c, *t.program, LS_IMAGE, t.entry, TASK_RETURN);
-    t.on->after = A_EXIT; SwitchToFiber(t.on->fiber);
+    t.on->after = A_EXIT; spurs_host::suspend(t);
 }
 static void run_taskset(Worker& me, u32 wid) {
     Inst& in = *me.in; Taskset& ts = *in.w[wid].ts; int id = -1; u32 last; { std::lock_guard l(in.m); last = ts.last; }
@@ -241,21 +256,27 @@ static void run_taskset(Worker& me, u32 wid) {
     Set b = bit_of((u32)id); u8* info = P(ts.ea + T_INFO + id * T_INFO_SIZE); Task*& slot = ts.tasks[id]; SpuThread* ran;
     if (!slot && !ld64(info + 24)) {                         // runs to completion: no second stack or local store needed
         u32 entry; const SpuProgram* p; ran = me.spu; task_load(*ran, me, wid, ts, (u32)id, entry, p);
+#ifndef __APPLE__
         // The engine's tasks (visible surfaces, then the lists of drawing commands) run one after the other, and the next frame cannot start before the last is done. So they come before
         // the jobs, which run beside them: Windows gives a thread of higher priority a processor at once, and one of the fast ones where there are two kinds.
         static const int prio = [] { const char* e = getenv("KZ_TPRIO"); return e ? atoi(e) : THREAD_PRIORITY_HIGHEST; }(); const bool up = prio && in.nspus > 1; if (up) SetThreadPriority(GetCurrentThread(), prio);
         struct Down { bool up; ~Down() { if (up) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL); } } down{ up };
-        const u64 t0 = jobs_on ? gcm_time_ns() : 0; spu_run(ran->c, *p, LS_IMAGE, entry, TASK_RETURN); if (jobs_on) { const u64 n = gcm_time_ns() - t0; if (job_stats) job_count(p->name, n); timeline(p->name, me.index | GetCurrentProcessorNumber() << 16, (u32)n); }
+#endif
+        const u64 t0 = jobs_on ? gcm_time_ns() : 0; spu_run(ran->c, *p, LS_IMAGE, entry, TASK_RETURN); if (jobs_on) { const u64 n = gcm_time_ns() - t0; if (job_stats) job_count(p->name, n); timeline(p->name, spurs_host::worker_label(me), (u32)n); }
     } else {
         if (!slot) {
             auto* t = new Task; t->spu = spu_new("task"); task_load(*t->spu, me, wid, ts, (u32)id, t->entry, t->program);
+#ifdef __APPLE__
+            t->fiber = new spurs_host::Stack(t, task_fiber);
+#else
             t->fiber = CreateFiberEx(0x10000, 0x800000, FIBER_FLAG_FLOAT_SWITCH, task_fiber, t);
             if (!t->fiber) kz_fatal(nullptr, "cannot create a task stack (error %lu)", GetLastError());
+#endif
             slot = t;
         }
         Task& t = *slot; ran = t.spu;
         for (;;) {
-            t.on = &me; kernel_area(*ran, me, wid); me.active = ran; spu_bind(ran); const u64 t0 = jobs_on ? gcm_time_ns() : 0; SwitchToFiber(t.fiber); if (jobs_on && in.nspus > 1) timeline(t.program->name, me.index | GetCurrentProcessorNumber() << 16, (u32)(gcm_time_ns() - t0)); spu_bind(me.spu); me.active = me.spu;
+            t.on = &me; kernel_area(*ran, me, wid); me.active = ran; spu_bind(ran); const u64 t0 = jobs_on ? gcm_time_ns() : 0; spurs_host::resume(t); if (jobs_on && in.nspus > 1) timeline(t.program->name, spurs_host::worker_label(me), (u32)(gcm_time_ns() - t0)); spu_bind(me.spu); me.active = me.spu;
             if (me.after == A_EXIT) break;
             bool again = false;
             line_update(ts.ea, [&](u8* l) {
@@ -269,18 +290,33 @@ static void run_taskset(Worker& me, u32 wid) {
         }
     }
     u32 code = ls32(*ran, LS_EXIT_CODE), box = ts.exit_box[id]; ts.exit_box[id] = 0;
-    if (slot) { DeleteFiber(slot->fiber); spu_delete(slot->spu); delete slot; slot = nullptr; }
+    if (slot) { spurs_host::destroy(slot->fiber); spu_delete(slot->spu); delete slot; slot = nullptr; }
     if (box) { st32(P(box), code); st32(P(box + 4), 1); }
     line_update(ts.ea, [&](u8* l) { for (u32 o : { T_RUNNING, T_READY, T_PENDING, T_ENABLED, T_SIGNALLED, T_WAITING }) set_store(l + o, set_load(l + o) & ~b); return true; });
 }
 
 // ---- workers: one host thread per virtual SPU
+#ifdef __APPLE__
+static void* worker_main(void* p) {
+#else
 static unsigned __stdcall worker_main(void* p) {
+#endif
     Worker& me = *(Worker*)p; Inst& in = *me.in;
+#ifdef __APPLE__
+    pthread_setname_np("SPURS worker");
+#else
     wchar_t n[32]; swprintf(n, 32, L"SPURS %08X.%u", in.ea, me.index); SetThreadDescription(GetCurrentThread(), n);
+#endif
     if (in.nspus > 1 && me.group != G_TASKS) thread_critical();
+#ifdef __APPLE__
+    uint64_t tid = 0;
+    pthread_threadid_np(nullptr, &tid);
+    me.tid = u32(tid);
+    spu_bind(me.spu);
+#else
     ULONG guard = 0x8000; SetThreadStackGuarantee(&guard); me.tid = GetCurrentThreadId();
     me.fiber = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH); spu_bind(me.spu);
+#endif
     static const int spins = [] { if (const char* e = getenv("KZ_SPINS")) return atoi(e); u32 n = cpu_count(); return n >= 8 ? 100 : 20; }();
     while (!in.quit) {
         auto& bell = in.bells[me.group]; u32 epoch = bell.epoch.load(); bool more = false;
@@ -297,7 +333,7 @@ static unsigned __stdcall worker_main(void* p) {
         if (me.wid < 0) {
             for (int i = 0; i < spins && bell.epoch.load(std::memory_order_relaxed) == epoch; i++) _mm_pause();
             if (jobs_on && in.nspus > 1) timeline("sleep", 0, me.index);
-            bell.sleepers++; WaitOnAddress(&bell.epoch, &epoch, 4, INFINITE); bell.sleepers--;
+            bell.sleepers++; if (!in.quit) bell.epoch.wait(epoch); bell.sleepers--;
             continue;
         }
         if (jobs_on && in.nspus > 1) timeline("enter", (u32)me.wid, me.index);
@@ -305,17 +341,35 @@ static unsigned __stdcall worker_main(void* p) {
         if (in.w[me.wid].ts) run_taskset(me, (u32)me.wid); else run_policy(me, (u32)me.wid);
     }
     { std::lock_guard l(in.m); leave(in, me); if (me.next >= 0) { untake(in, (u32)me.next); me.next = -1; } }
-    spu_bind(nullptr); ConvertFiberToThread(); return 0;
+    spu_bind(nullptr);
+#ifndef __APPLE__
+    ConvertFiberToThread();
+#endif
+    return 0;
 }
 static void start_workers(Inst& in) { // lock held; instances that never get a workload cost nothing
     if (!in.workers.empty()) return;
+#ifndef __APPLE__
     static std::once_flag once; std::call_once(once, [] { timeBeginPeriod(1); });
+#endif
     static std::atomic<u32> groups{ 0 }; u32 g = groups++;
     for (u32 i = 0; i < in.nspus + in.task_workers; i++) {
         auto w = std::make_unique<Worker>(); w->group = i < in.nspus ? G_SPU : G_TASKS; w->num = i < in.nspus ? i : i - in.nspus; w->in = &in; w->index = i; w->id = 0x04000000 + (g << 8) + i; w->spu = spu_new("idle"); w->spu->id = w->id; w->active = w->spu;
         in.workers.push_back(std::move(w));
     }
+#ifdef __APPLE__
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) || pthread_attr_setstacksize(&attr, 16 << 20))
+        kz_fatal(nullptr, "cannot configure SPURS workers");
+    for (auto& w : in.workers) {
+        pthread_t thread;
+        if (pthread_create(&thread, &attr, worker_main, w.get())) kz_fatal(nullptr, "cannot create SPURS worker");
+        w->thread = thread;
+    }
+    pthread_attr_destroy(&attr);
+#else
     for (auto& w : in.workers) if (!(w->thread = (void*)_beginthreadex(nullptr, 16 << 20, worker_main, w.get(), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr))) kz_fatal(nullptr, "cannot create an SPU thread");
+#endif
 }
 
 // SPU thread system calls that PPU code uses on SPURS threads (the printf service). False when not handled.
@@ -345,11 +399,13 @@ HLE(cellSpursAttributeSetNamePrefix) { // (attribute, prefix, length)
     memset(P(A32(0) + 32), 0, 16); memcpy(P(A32(0) + 32), P(A(1)), A32(2)); RET(OK);
 }
 HLE(cellSpursAttributeSetSpuThreadGroupType) { NEED(A(0), 8, CORE_E); RET(OK); } // how lv2 would share SPUs with other thread groups; there are none
+#ifndef __APPLE__
 // The animation library keeps poses that do not fit into an SPU's local store in main memory, 32 KB for each SPU, and an SPU finds its own by its number. The engine sets that up for its 5 SPUs (sub_35000). The sixth we may
 // add then has none, and a blend of more poses than fit stops it: the exoskeleton's skeleton is so large that only three do. The library takes up to 6 (edgeAnim: size of the areas, set up).
 PPU_FUNC(orig_0039E068); PPU_FUNC(orig_0039E1E8);
 PPU_FUNC(sub_0039E068) { if ((u32)ctx.r[3] == 5) ctx.r[3] = 6; orig_0039E068(ctx, base); }   // (SPUs, which of them, size)
 PPU_FUNC(sub_0039E1E8) { if ((u32)ctx.r[4] == 5) ctx.r[4] = 6; orig_0039E1E8(ctx, base); }   // (context, SPUs, which of them, size, areas)
+#endif
 HLE(cellSpursInitializeWithAttribute) { // (spurs, attribute)
     u32 s = A32(0), a = A32(1); NEED(s, 128, CORE_E); NEED(a, 8, CORE_E);
     std::lock_guard g(inst_lock); if (find_inst(s)) RET(CORE_E | E_STAT);
@@ -370,7 +426,7 @@ HLE(cellSpursInitializeWithAttribute) { // (spurs, attribute)
 HLE(cellSpursFinalize) {
     INST(in, A(0));
     { std::lock_guard l(in->m); for (auto& w : in->w) if (w.state != ST_NONE) RET(CORE_E | E_BUSY); }
-    in->quit = true; kick(*in, 64); for (auto& w : in->workers) { WaitForSingleObject(w->thread, INFINITE); CloseHandle(w->thread); spu_delete(w->spu); w->active = w->spu = nullptr; }
+    in->quit = true; kick(*in, 64); for (auto& w : in->workers) { spurs_host::join(*w); spu_delete(w->spu); w->active = w->spu = nullptr; }
     std::lock_guard g(inst_lock); for (auto& i : insts) if (i.load() == in) i.store(nullptr); // the object itself stays: a late caller may still hold it
     RET(OK);
 }
@@ -384,7 +440,7 @@ HLE(cellSpursGetInfo) { // (spurs, info[280]); offsets confirmed by the engine's
 HLE(cellSpursSetExceptionEventHandler) { INST(in, A(0)); if (A32(1) >= WKL_MAX) RET(POLICY_E | E_INVAL); RET(OK); }
 HLE(cellSpursAttachLv2EventQueue) { // (spurs, queue, port*, dynamic)
     INST(in, A(0)); u32 p = A32(2); if (!p) RET(CORE_E | E_NULL); std::lock_guard g(in->port_lock); u32 n = ld8(P(p));
-    if (A32(3)) { for (n = 16; n < 64 && in->ports[n].used; n++); if (n == 64) RET(CORE_E | E_BUSY); } else if (n > 63) RET(CORE_E | E_INVAL); else if (in->ports[n].used) RET(CORE_E | E_BUSY);
+    if (A32(3)) { for (n = 16; n < 64 && in->ports[n].used; n++) {} if (n == 64) RET(CORE_E | E_BUSY); } else if (n > 63) RET(CORE_E | E_INVAL); else if (in->ports[n].used) RET(CORE_E | E_BUSY);
     in->ports[n] = { A32(1), nullptr, true }; st8(P(p), (u8)n); RET(OK);
 }
 HLE(cellSpursDetachLv2EventQueue) { // (spurs, port)
@@ -447,7 +503,7 @@ HLE(cellSpursReadyCountStore) { // (spurs, id, value)
     if (jobs_on) timeline("ready by ppu", i, v);
     { static const u32 dbg_post = getenv("KZ_DBG_POST") ? atoi(getenv("KZ_DBG_POST")) : 0; static u32 seen; Workload& w = in->w[i];
       if (dbg_post && gcm_flips() >= dbg_post && gcm_flips() < dbg_post + 3 && guest_str(w.name_ea) == "jm_post") {
-        static FILE* const f = fopen("build/runs/postlists.txt", "w"); const u32 d = (u32)w.arg; for (int k = 0; k < 4; k++) { const u32 n = ld32(P(d + 0x20 + 4 * k)), arr = ld32(P(d + 0x30 + 4 * k)), said = ld16(P(d + 0x40 + 16 * k)); fprintf(f, "flip %u lr %X thread kind %d entries %u at %08X announced %u, value %u\n", gcm_flips(), (u32)ctx.lr, k, n, arr, said, v);
+        static FILE* const f = fopen("build/runs/postlists.txt", "w"); const u32 d = (u32)w.arg; for (int k = 0; k < 4; k++) { const u32 n = ld32(P(d + 0x20 + 4 * k)), arr = ld32(P(d + 0x30 + 4 * k)), said = ld16(P(d + 0x40 + 16 * k)); fprintf(f, "flip %llu lr %X thread kind %d entries %u at %08X announced %u, value %u\n", gcm_flips(), (u32)ctx.lr, k, n, arr, said, v);
           if (k == (int)ld8(P(d + 0x10 + 4)) || said) for (u32 q = 0; q < n && q < 64; q++) { const u64 e = ld64(P(arr + q * 8)); if (e) fprintf(f, "   entry %u: %016llX\n", q, e); } }
         fprintf(f, "  stack:"); for (u32 sp = (u32)ctx.r[1], q = 0; q < 12 && sp; q++) { sp = (u32)ld64(P(sp)); if (!sp) break; fprintf(f, " %X", (u32)ld64(P(sp + 16))); } fprintf(f, "\n"); fprintf(f, "  data:"); for (u32 q = 0; q < 0x80; q += 4) fprintf(f, " %08X", ld32(P(d + q))); fprintf(f, "\n"); fflush(f); (void)seen; } }
     line_update(in->ea, [&](u8* g) { g[S_READY + i] = (u8)v; return true; }); if (v) kick(*in, in->nspus, 1u << in->w[i].group); RET(OK);

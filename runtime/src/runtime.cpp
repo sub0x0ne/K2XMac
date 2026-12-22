@@ -87,14 +87,7 @@ u64 kz_timebase() { // 79.8 MHz, the rate the engine is told by sys_time_get_tim
 }
 
 // ---- memory
-// User memory: 256 MB, up to the mapped region at MAP_LO. The console has 213 MB; the engine takes what is free minus 106 MB as its heap
-// (sub_00060C40), and update 1.29's menus with the port's additions (a 14 KB longer main menu) no longer fit the 107 MB the console's
-// budget gives it ("Out of memory!"). With 256 MB it gets 150 MB; nothing else changes.
-static constexpr u32 HEAP_LO = 0x20000000, HEAP_HI = 0x30000000;
-static std::mutex mem_lock;
-static std::map<u32, u32> mem_blocks;
-static u32 mem_used;
-
+void mem_decommit(u32 a, u32 n) { VirtualFree(g_mem + a, n, MEM_DECOMMIT); }
 void mem_commit(u32 a, u32 n) {
     if (!VirtualAlloc(g_mem + a, n, MEM_COMMIT, PAGE_READWRITE)) kz_fatal(nullptr, "cannot commit %u bytes at %08X (error %lu)", n, a, GetLastError());
 }
@@ -133,38 +126,7 @@ void section_unmap(u32 a, u32 n) {
     if (sz != n && !VirtualFree(g_mem + lo, sz, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) kz_fatal(nullptr, "cannot join guest address space at %08X (error %lu)", lo, GetLastError());
     view_free[lo] = sz;
 }
-u32 mem_alloc(u32 n, u32 align) {
-    std::lock_guard g(mem_lock);
-    n = (n + 0xFFFF) & ~0xFFFFu; if (align < 0x10000) align = 0x10000;
-    if (!n) return 0;
-    u64 at = HEAP_LO;
-    for (auto& [a, s] : mem_blocks) { at = (at + align - 1) & ~(u64)(align - 1); if (at + n <= a) break; at = (u64)a + s; }
-    at = (at + align - 1) & ~(u64)(align - 1);
-    if (at + n > HEAP_HI) return 0;
-    mem_blocks[(u32)at] = n; mem_used += n; mem_commit((u32)at, n);
-    return (u32)at;
-}
-bool mem_free(u32 a) {
-    std::lock_guard g(mem_lock);
-    auto it = mem_blocks.find(a); if (it == mem_blocks.end()) return false;
-    VirtualFree(g_mem + a, it->second, MEM_DECOMMIT); rsx_discard(a, it->second);
-    mem_used -= it->second; mem_blocks.erase(it); return true;
-}
-void mem_info(u32& total, u32& avail) { std::lock_guard g(mem_lock); total = HEAP_HI - HEAP_LO; avail = total - mem_used; }
-
-bool mem_charge(s64 n) {
-    std::lock_guard g(mem_lock); s64 u = (s64)mem_used + n;
-    if (u < 0 || u > HEAP_HI - HEAP_LO) return false; mem_used = (u32)u; return true;
-}
-
-// Thread stacks and TLS live outside the game's memory budget, as they do on the console.
-static std::atomic<u32> stack_top{ 0xD0000000 };
-static u32 stack_alloc(u32 n) {
-    n = (n + 0xFFFF) & ~0xFFFFu;
-    u32 a = stack_top.fetch_add(n + 0x10000); // unmapped gap between stacks
-    if (a >= 0xDFFF0000 || n > 0xE0000000 - a) kz_fatal(nullptr, "out of guest stack space");
-    mem_commit(a, n); return a;
-}
+#include "guest_threads.inc"
 
 // ---- precise sleeping
 // Short waits spin, giving way to any thread that wants the core. A thread that polls like that for more than 1 ms, or asks for 1 ms or more, gets a
@@ -197,36 +159,6 @@ void game_sleep(PPUContext& ctx) {
             for (const u64 t0 = gcm_time_ns(); gcm_time_ns() - t0 < us * 1000;) { bool busy = false; for (u32 i = 0; i < n && !busy; i++) busy = ld32(g_mem + ld32(g_mem + table + i * 4) + 16) != 0; if (!busy) { main_loop_start = gcm_time_ns(); return; } if (static const bool tl = getenv("KZ_TIMELINE"); tl) { static u32 last; u32 m = 0; for (u32 i = 0; i < n; i++) if (ld32(g_mem + ld32(g_mem + table + i * 4) + 16)) m |= 1u << i; if (m != last) timeline("busy queues", last = m, ld32(g_mem + table + 4 * __builtin_ctz(m | 1u << 31))); } for (int i = 0; i < 24; i++) _mm_pause(); }
             return; } }
     sleep_us(us);
-}
-
-// ---- TLS
-static u32 tls_image, tls_filesz, tls_memsz;
-void tls_configure(u32 i, u32 f, u32 m) { tls_image = i; tls_filesz = f; tls_memsz = m; }
-u32 tls_create() {
-    u32 a = stack_alloc(tls_memsz + 0x30);
-    memcpy(g_mem + a + 0x30, g_mem + tls_image, tls_filesz);
-    return a + 0x30 + 0x7000; // PPC64 ELF TLS bias
-}
-
-// ---- threads
-static std::atomic<u32> next_thread{ 0x1000001 };
-static std::mutex threads_lock;
-static std::map<u64, GuestThread*> threads; // entries are kept for the life of the process
-GuestThread* thread_self() { return tl_thread; }
-GuestThread* thread_main() { std::lock_guard g(threads_lock); for (auto& [id, t] : threads) if (t->name == "main") return t; return nullptr; }
-GuestThread* thread_find(u64 id) { std::lock_guard g(threads_lock); auto i = threads.find(id); return i == threads.end() ? nullptr : i->second; }
-
-GuestThread* thread_new(u32 opd, u64 arg, s32 prio, u32 stack, const char* name, bool joinable) {
-    auto* t = new GuestThread;
-    t->id = next_thread++; t->opd = opd; t->arg = arg; t->prio = prio; t->name = name ? name : ""; t->joinable = joinable;
-    t->stack_size = std::max(stack, 0x4000u); t->stack = stack_alloc(t->stack_size);
-    PPUContext& c = t->ctx;
-    c.thread = t;
-    c.r[1] = t->stack + ((t->stack_size + 0xFFFF) & ~0xFFFFu) - 0x200;
-    c.r[3] = arg;
-    if (tls_memsz) c.r[13] = tls_create();
-    { std::lock_guard g(threads_lock); threads[t->id] = t; }
-    return t;
 }
 
 static LONG CALLBACK on_fault(EXCEPTION_POINTERS* e) {
@@ -271,14 +203,6 @@ void thread_exit(u64 code) {
     kz_log("thread ended: %s, code %llX", tl_thread->name.c_str(), code);
     tl_thread->exit_code = code; tl_thread = nullptr;
     _endthreadex(0); for (;;) Sleep(INFINITE);
-}
-
-// ---- dispatch
-void guest_call(PPUContext& ctx, u32 opd) {
-    u32 code = ld32(g_mem + opd); u64 toc = ctx.r[2];
-    ctx.r[2] = ld32(g_mem + opd + 4);
-    u8* base = g_mem; KZ_CALL_INDIRECT(0, code);
-    ctx.r[2] = toc;
 }
 
 static std::vector<ImportFn> import_fn;

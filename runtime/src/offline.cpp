@@ -29,7 +29,12 @@ HLE(cellNetCtlNetStartDialogUnloadAsync) { if (!dialog.exchange(0)) RET(0x801301
 
 // ---- sockets. They can be created and configured, but no packet leaves or arrives.
 enum : u32 { N_BADF = 9, N_INVAL = 22, N_AGAIN = 35, N_NETDOWN = 50, N_NETUNREACH = 51, N_NOTCONN = 57 };
-struct Sock { int type; u16 port = 0; u32 ip = 0; }; static std::map<u32, Sock> socks; static u32 next_sock = 1;
+struct Sock {
+    int type;
+    u16 port = 0;
+    u32 ip = 0, protocol = 0;
+    std::map<u32,u32> options;
+}; static std::map<u32, Sock> socks; static u32 next_sock = 1;
 static u32 errno_cell() { static thread_local u32 a; if (!a) a = svc_alloc(4, 4); return a; }
 static void fail(PPUContext& ctx, const char* f, u32 e) { st32(P(errno_cell()), e); once(f, e); ctx.r[3] = (u64)-1; }
 HLE(_sys_net_errno_loc) { ctx.r[3] = errno_cell(); }
@@ -37,9 +42,68 @@ HLE(sys_net_initialize_network_ex) { once("sys_net_initialize_network_ex", 0); R
 HLE(sys_net_finalize_network) { std::lock_guard g(lock); socks.clear(); RET(OK); }
 HLE(sys_net_free_thread_context) { RET(OK); }
 HLE(sys_net_show_ifconfig) { kz_log("offline: no network interface"); RET(OK); }
-HLE(socket) { std::lock_guard g(lock); u32 s = next_sock++; socks[s] = { (int)A32(1) }; RET(s); } // (family, type, protocol)
+HLE(socket) { std::lock_guard g(lock); u32 s = next_sock++; socks[s] = { (int)A32(1), 0, 0, A32(2) }; RET(s); } // (family, type, protocol)
 HLE(socketclose) { std::lock_guard g(lock); if (!socks.erase(A32(0))) return fail(ctx, "socketclose", N_BADF); RET(OK); }
-HLE(setsockopt) { std::lock_guard g(lock); if (!socks.count(A32(0))) return fail(ctx, "setsockopt", N_BADF); RET(OK); } // options only shape traffic, and there is none
+HLE(setsockopt) {
+    std::lock_guard g(lock); auto i = socks.find(A32(0));
+    if (i == socks.end()) return fail(ctx, "setsockopt", N_BADF);
+    if (A32(1) == 0xffff && A32(3) && A32(4) == 4) i->second.options[A32(2)] = ld32(P(A32(3)));
+    RET(OK);
+}
+#ifdef KZ_HEADLESS
+HLE(getsockopt) {
+    std::lock_guard g(lock); auto i = socks.find(A32(0));
+    if (i == socks.end()) return fail(ctx, "getsockopt", N_BADF);
+    if (!A32(3) || !A32(4) || ld32(P(A32(4))) < 4) return fail(ctx, "getsockopt", N_INVAL);
+    if (A32(1) != 0xffff) return fail(ctx, "getsockopt", 42); // ENOPROTOOPT
+    auto& s = i->second;
+    u32 value = 0;
+    if (A32(2) == 0x1008) value = s.type;
+    else if (A32(2) == 0x1007) value = 0; // no pending asynchronous error
+    else if (auto opt = s.options.find(A32(2)); opt != s.options.end()) value = opt->second;
+    else if (A32(2) != 4) return fail(ctx, "getsockopt", 42);
+    st32(P(A32(3)),value); st32(P(A32(4)),4); RET(OK);
+}
+HLE(getpeername) {
+    std::lock_guard g(lock);
+    fail(ctx, "getpeername", socks.contains(A32(0)) ? N_NOTCONN : N_BADF);
+}
+HLE(shutdown) {
+    std::lock_guard g(lock);
+    fail(ctx, "shutdown", !socks.contains(A32(0)) ? N_BADF : A32(1)>2 ? N_INVAL : N_NOTCONN);
+}
+HLE(gethostbyaddr) { once("gethostbyaddr", N_NETDOWN); ctx.r[3] = 0; }
+HLE(sys_net_get_sockinfo) {
+    std::lock_guard g(lock); auto i = socks.find(A32(0));
+    if (i == socks.end()) return fail(ctx, "sys_net_get_sockinfo", N_BADF);
+    if (!A32(1) || s32(A32(2)) < 1) return fail(ctx, "sys_net_get_sockinfo", N_INVAL);
+    auto& s = i->second;
+    auto* p = P(A32(1)); memset(p,0,36); // no queues or remote endpoint
+    st32(p,i->first); st32(p+4,s.protocol); st32(p+16,s.ip); st32(p+20,s.port); RET(OK);
+}
+HLE(socketpoll) {
+    const auto count = A32(1); const auto ms = s32(A32(2));
+    if (count > 1024 || (count && !A32(0))) return fail(ctx, "socketpoll", N_INVAL);
+    const auto start = kz_guest_us();
+    for (;;) {
+        u32 errors = 0;
+        {
+            std::lock_guard g(lock);
+            for (u32 i=0; i<count; ++i) {
+                auto* p = P(A32(0)+8*i);
+                s32 fd = ld32(p);
+                bool invalid = fd >= 0 && !socks.contains(fd);
+                st16(p+6,invalid ? 0x20 : 0); // POLLNVAL
+                errors += invalid;
+            }
+        }
+        if (errors || !ms) RET(errors);
+        u64 elapsed = kz_guest_us()-start;
+        if (ms > 0 && elapsed >= u64(ms)*1000) RET(0);
+        sleep_us(ms < 0 ? 10000 : std::min<u64>(10000,u64(ms)*1000-elapsed));
+    }
+}
+#endif
 HLE(bind) { std::lock_guard g(lock); auto i = socks.find(A32(0)); if (i == socks.end()) return fail(ctx, "bind", N_BADF); static u16 eph = 49152; u16 p = ld16(P(A(1) + 2)); i->second.port = p ? p : eph++; i->second.ip = ld32(P(A(1) + 4)); RET(OK); } // {u8 length, u8 family, u16 port, u32 address, ..}
 HLE(getsockname) { std::lock_guard g(lock); auto i = socks.find(A32(0)); if (i == socks.end()) return fail(ctx, "getsockname", N_BADF); u32 o = A32(1); memset(P(o), 0, 16); st8(P(o), 16); st8(P(o + 1), 2); st16(P(o + 2), i->second.port); st32(P(o + 4), i->second.ip); if (A32(2)) st32(P(A(2)), 16); RET(OK); }
 HLE(listen) { std::lock_guard g(lock); if (!socks.count(A32(0))) return fail(ctx, "listen", N_BADF); RET(OK); }
@@ -66,9 +130,15 @@ HLE(sceNpTerm) { if (!np_on) RET(0x8002AA01); np_on = false; RET(OK); }
 // mounting them. Nothing is decrypted and no licence is made up: a file that is not there is not available, an encrypted one
 // (NPD: an EDAT or SDAT, which needs the console's licence) is not available either, and a plain file of the player's own copy is.
 HLE(sceNpDrmIsAvailable) {
-    std::filesystem::path h; std::vector<u8> head;
-    if (!A32(1) || !fs_guest_file(A32(1), h)) RET(0x80010006);       // not a path the game can have
-    FILE* f = _wfopen(h.c_str(), L"rb"); if (!f) { kz_log("np drm: %s is not there", (const char*)P(A(1))); RET(0x80010006); }
+    if (!A32(1)) RET(0x80010006);                                   // no path to ask about
+    std::filesystem::path h;
+    if (!fs_guest_file(A32(1), h)) { kz_log("np drm: %s is not there", (const char*)P(A(1))); RET(0x80010006); }
+#ifdef _WIN32
+    FILE* f = _wfopen(h.c_str(), L"rb");
+#else
+    FILE* f = fopen(h.c_str(), "rb");
+#endif
+    if (!f) { kz_log("np drm: %s is not there", (const char*)P(A(1))); RET(0x80010006); }
     char m[4] = {}; const size_t n = fread(m, 1, 4, f); fclose(f);
     if (n == 4 && !memcmp(m, "NPD\0", 4)) { kz_log("np drm: %s is encrypted content: not available", (const char*)P(A(1))); RET(0x80010006); }
     kz_log("np drm: %s is a plain file of the player's copy: available", (const char*)P(A(1))); RET(OK);

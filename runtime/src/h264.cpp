@@ -1,4 +1,8 @@
 #include "h264.h"
+#include <algorithm>
+#include <cstring>
+
+#ifndef __APPLE__
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -7,9 +11,7 @@
 #include <mfidl.h>
 #include <mftransform.h>
 #include <wmcodecdsp.h>
-#include <algorithm>
 #include <cstdio>
-#include <cstring>
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "ole32.lib")
@@ -57,6 +59,8 @@ const char* H264Decoder::decode(const uint8_t* d, size_t n, uint64_t tag, const 
 const char* H264Decoder::finish(const std::function<void(Picture&&)>& out) {
     State& s = *s_; if (!s.t || !s.started) return nullptr; s.t->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0); s.t->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0); auto e = s.pull(out); s.t->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0); s.started = false; return e;
 }
+
+#endif
 
 size_t picture_bytes(const Picture& p, PicFormat f) { size_t n = (size_t)p.width * p.height; return f == PicFormat::yuv420 ? n + 2 * (size_t)((p.width + 1) / 2) * ((p.height + 1) / 2) : f == PicFormat::uyvy ? n * 2 : n * 4; }
 void picture_convert(const Picture& p, PicFormat f, bool hd, uint8_t alpha, uint8_t* out) {

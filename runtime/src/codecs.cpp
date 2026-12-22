@@ -1,5 +1,5 @@
 // cellVdec and cellAdec for the movie player that is built into the executable (0x9DBxxx..0x9F7xxx).
-// The disc's movies are H.264 (Windows' decoder, h264.cpp) with AC-3 sound (ac3.cpp). Every decoder has its own thread, which decodes and then
+// The disc's movies are H.264 (h264.cpp) with AC-3 sound (ac3.cpp). Every decoder has its own thread, which decodes and then
 // calls the player's callback, as on the console. Structure offsets were checked against the player: video 0x9F1968, 0x9F1DA0, 0x9F1ED0,
 // 0x9F2480, 0x9F2868; audio 0x9EFF40, 0x9F03E8, 0x9F0510, 0x9F0858, 0x9F0F08.
 #include "services.h"
@@ -34,17 +34,20 @@ static bool deliver(PPUContext& ctx, Codec& c, Out&& o, u32 msg) {
 static u32 new_item(Codec& c, u32 bytes) { u32& a = c.items[c.next_item++ % (READY + 2)]; if (!a) a = svc_alloc(256, 16); memset(P(a), 0, bytes); return a; }
 
 static void video_main(PPUContext& ctx, Codec& c) {
-    H264Decoder dec; const char* err = dec.open(); std::map<u64, Au> tags; u64 n = 0; if (err) kz_fatal(&ctx, "movies cannot be decoded: %s. Windows \"N\" editions need the Media Feature Pack.", err);
-    auto give = [&](Picture&& p) {
+    H264Decoder dec; const char* err = dec.open(); std::map<u64, Au> tags; u64 n = 0; if (err) kz_fatal(&ctx, "movies cannot be decoded: %s", err);
+    auto emit = [&](Picture&& p) {
         Out o; o.item = new_item(c, 0x60); u32 a = o.item; Au t; if (auto i = tags.find(p.tag); i != tags.end()) { t = i->second; tags.erase(i); } while (!tags.empty() && tags.begin()->first + 64 < p.tag) tags.erase(tags.begin());
         // {codec 1 = H.264, address, size, u8 units, {pts}[2], {dts}[2], u64 user[2], status, attribute 0 = normal, picture info}. Picture info is not filled in: the player never reads it.
         st32(P(a), 1); st32(P(a + 4), t.addr); st32(P(a + 8), t.size); st8(P(a + 12), 1); st32(P(a + 16), t.pts[0]); st32(P(a + 20), t.pts[1]); st32(P(a + 24), ~0u); st32(P(a + 28), ~0u);
         st32(P(a + 32), t.dts[0]); st32(P(a + 36), t.dts[1]); st32(P(a + 40), ~0u); st32(P(a + 44), ~0u); st64(P(a + 48), t.user); st32(P(a + 72), a + 0x50);
         o.pic = std::move(p); deliver(ctx, c, std::move(o), VM_PICOUT);
     };
+    auto& give = emit;
     for (;;) {
         Au u; { std::unique_lock l(c.m); c.cv.wait(l, [&] { return c.close || !c.in.empty(); }); if (c.close) return; u = std::move(c.in.front()); }
-        if (u.end) { err = dec.finish(give); tags.clear(); { std::lock_guard l(c.m); c.in.pop_front(); c.seq = c.ending = false; } kz_log("movie video: sequence done after %llu pictures", n); n = 0; tell(ctx, c, VM_SEQDONE, 0); continue; }
+        if (u.end) {
+            err = dec.finish(give);
+            tags.clear(); { std::lock_guard l(c.m); c.in.pop_front(); c.seq = c.ending = false; } kz_log("movie video: sequence done after %llu pictures", n); n = 0; tell(ctx, c, VM_SEQDONE, 0); continue; }
         u64 tag = n++; Au meta; meta.addr = u.addr; meta.size = u.size; for (int i = 0; i < 2; i++) { meta.pts[i] = u.pts[i]; meta.dts[i] = u.dts[i]; } meta.user = u.user; tags[tag] = meta;
         err = dec.decode(u.data.data(), u.data.size(), tag, give); if (err) kz_log("movie video: access unit %llu: %s", tag, err);
         { std::lock_guard l(c.m); if (!c.in.empty()) c.in.pop_front(); } tell(ctx, c, VM_AUDONE, err ? 0x80610105 : 0);
@@ -71,11 +74,13 @@ static void audio_main(PPUContext& ctx, Codec& c) {
 }
 static PPU_FUNC(codec_thread) { u32 id = A32(0); std::shared_ptr<Codec> c; { std::lock_guard g(lock); c = codecs[id]; } c->video ? video_main(ctx, *c) : audio_main(ctx, *c); { std::lock_guard l(c->m); c->done = true; } c->cv.notify_all(); ctx.r[3] = 0; }
 
+static u32 codec_descriptor() { return native_descriptor(codec_thread); }
+
 static void open(PPUContext& ctx, bool video) { // (type*, resources*, {callback, argument}*, handle*)
     u32 type = ld32(P(A(0))), cb = A32(2); if (!cb || !A32(3)) RET(video ? V_ARG : A_ARG);
     if (video ? type != 1 : type != 2) kz_fatal(&ctx, "%s decoder type %u; the disc's movies only need %s", video ? "video" : "audio", type, video ? "H.264 (1)" : "AC-3 (2)");
     auto c = std::make_shared<Codec>(); c->video = video; c->fn = ld32(P(cb)); c->arg = ld32(P(cb + 4)); { std::lock_guard g(lock); c->id = next_id++; codecs[c->id] = c; } st32(P(A(3)), c->id);
-    static const u32 desc = native_descriptor(codec_thread); thread_start(thread_new(desc, c->id, 1001, 0x10000, video ? "movie video" : "movie sound", false)); RET(OK);
+    static const u32 desc = codec_descriptor(); thread_start(thread_new(desc, c->id, 1001, 0x10000, video ? "movie video" : "movie sound", false)); RET(OK);
 }
 static void close(PPUContext& ctx, bool video) {
     auto c = find(A32(0), video); if (!c) RET(video ? V_ARG : A_ARG); { std::unique_lock l(c->m); c->close = true; c->cv.notify_all(); if (!c->cv.wait_for(l, std::chrono::seconds(5), [&] { return c->done; })) kz_fatal(&ctx, "movie decoder %08X does not stop", c->id); }
@@ -91,14 +96,35 @@ static u32 feed(Codec& c, u32 a) { // the data is copied, so the player may reus
 #define CODEC(v) auto c = find(A32(0), v); if (!c) RET(v ? V_ARG : A_ARG)
 
 // The decoders bring their own memory, so the player is asked for the smallest block it can hand out.
+#ifdef KZ_HEADLESS
+static std::atomic<int> vdec_open{ 0 };
+static std::atomic<u64> vdec_active_ns{ 0 };
+static void movie_picture() { vdec_active_ns.store(gcm_time_ns(), std::memory_order_relaxed); }
+static void movie_video(bool open) {
+    if (open) {
+        movie_picture();
+        vdec_open.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        int cur = vdec_open.load(std::memory_order_relaxed);
+        while (cur > 0 && !vdec_open.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {}
+    }
+}
+bool movie_video_active() {
+    if (vdec_open.load(std::memory_order_relaxed) <= 0) return false;
+    const u64 last = vdec_active_ns.load(std::memory_order_relaxed);
+    const u64 now = gcm_time_ns();
+    return now >= last && (now - last) < 1500000000ull;
+}
+#else
 void movie_video(bool open); void movie_picture(); // movie_pause.cpp
+#endif
 HLE(cellVdecQueryAttrEx) { if (ld32(P(A(0))) != 1) kz_fatal(&ctx, "video decoder type %u", ld32(P(A(0)))); u32 o = A32(1); st32(P(o), 0x10000); st8(P(o + 4), QUEUE); st32(P(o + 8), 0x280000); st32(P(o + 12), 0x260000); RET(OK); } // {memory, u8 queue length, version upper, lower}; the player reads the first field only
-HLE(cellVdecOpenEx) { open(ctx, true); movie_video(true); }
-HLE(cellVdecClose) { close(ctx, true); movie_video(false); }
+HLE(cellVdecOpenEx) { open(ctx, true); if (ctx.r[3] == OK) movie_video(true); }
+HLE(cellVdecClose) { close(ctx, true); if (ctx.r[3] == OK) movie_video(false); }
 HLE(cellVdecStartSeq) { CODEC(true); RET(start(*c)); }
 HLE(cellVdecEndSeq) { CODEC(true); RET(end(*c)); }
 HLE(cellVdecSetFrameRate) { CODEC(true); kz_log("movie video: frame rate code %X", A32(1)); RET(OK); } // pictures carry their own times; the code only helps the console plan ahead
-HLE(cellVdecDecodeAu) { CODEC(true); if (A32(1)) kz_fatal(&ctx, "video decoding mode %u", A32(1)); RET(feed(*c, A32(2))); }
+HLE(cellVdecDecodeAu) { CODEC(true); if (A32(1)) kz_fatal(&ctx, "video decoding mode %u", A32(1)); const u32 r = feed(*c, A32(2)); if (r == OK) movie_picture(); RET(r); }
 HLE(cellVdecGetPicItem) { CODEC(true); std::lock_guard l(c->m); if (c->out.empty()) RET(V_EMPTY); st32(P(A(1)), c->out.front().item); RET(OK); }
 HLE(cellVdecGetPicture) { // (handle, {s32 format, s32 colour matrix, u8 alpha}*, buffer or 0 to drop the picture)
     CODEC(true); Picture p; { std::lock_guard l(c->m); if (c->out.empty()) RET(V_EMPTY); p = std::move(c->out.front().pic); c->out.pop_front(); c->cv.notify_all(); } u32 f = ld32(P(A(1))), m = ld32(P(A(1) + 4)); movie_picture(); if (!A32(2)) RET(OK);

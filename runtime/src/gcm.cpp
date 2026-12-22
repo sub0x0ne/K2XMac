@@ -6,6 +6,14 @@
 #include "cpus.h"
 #include "gpu/post.h"
 #include "rsx_backend.h"
+#ifdef KZ_HEADLESS
+#include <chrono>
+#ifdef KZ_UPSTREAM_GPU
+#include "port_settings.h"
+#include "display_sync.h"
+#include <pthread.h>
+#endif
+#else
 #include "port_settings.h"
 #include "display_sync.h"
 #include "kbm.h"
@@ -13,6 +21,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <timeapi.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <atomic>
@@ -20,7 +29,9 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifndef KZ_HEADLESS
 #pragma comment(lib, "winmm.lib")
+#endif
 
 static constexpr u32 LOCAL = 0xC0000000, LOCAL_SIZE = 0x0F900000;       // 249 MB, what the retail driver exposes
 static constexpr u32 DRV = 0xE0000000;                                  // driver-owned guest memory
@@ -37,7 +48,13 @@ static Buf bufs[8];
 static std::atomic<u32> h_vblank{ 0 }, h_flip{ 0 }, h_user{ 0 }, h_graphics{ 0 }, h_queue{ 0 };
 static std::atomic<u32> flip_mode{ 2 };                                 // 1 = follow the display, 2 = immediately
 static std::atomic<u64> vblanks{ 0 }, flips{ 0 };
+#ifdef KZ_HEADLESS
+static std::atomic<bool> vblank_event;
+static void notify_interrupt() { vblank_event.store(true); vblank_event.notify_one(); }
+#else
 static HANDLE vblank_event;
+static void notify_interrupt() { SetEvent(vblank_event); }
+#endif
 
 static std::atomic_ref<u32> ctl(u32 o) { return std::atomic_ref<u32>(*(u32*)P(CONTROL + o)); } // 0 put, 4 get, 8 reference
 
@@ -63,8 +80,14 @@ static u32 unmap_io(u32 io) {
 // Native functions callable from guest code: descriptors point at unused words inside import stubs.
 u32 native_descriptor(PPUFunc* f) {
     static std::mutex m; static u32 n; std::lock_guard g(m);
-    if (n >= kz_import_count) kz_fatal(nullptr, "out of native descriptors");
+    if (n >= kz_import_count || n >= (DRV + DRV_SIZE - DESC) / 8) kz_fatal(nullptr, "out of native descriptors");
+#ifdef KZ_HEADLESS
+    // Decoder callbacks may be registered before GCM initializes driver memory.
+    // mprotect on the later, overlapping driver commit preserves these bytes.
+    if (!n) mem_commit(DESC, DRV + DRV_SIZE - DESC);
+#endif
     u32 code = kz_imports[n].stub + 4, d = DESC + n++ * 8;
+    if (code < kz_text_begin || code >= kz_text_end || (code & 3)) kz_fatal(nullptr, "invalid native descriptor slot");
     if (kz_func_table[(code - kz_text_begin) / 4]) kz_fatal(nullptr, "native descriptor slot %08X is taken", code);
     kz_func_table[(code - kz_text_begin) / 4] = f; st32(P(d), code); st32(P(d + 4), 0); return d;
 }
@@ -78,13 +101,27 @@ static bool counts_two(int fps) { return fps == 30 || fps == 45; } // the engine
 // only ever run so; faster, the Landing Bay scenes of The Cruiser freed something a character still held (docs/STATUS.md, 19 December 2026). The 2 s cover the
 // moment between two cut scenes in which the game plays for a few frames. UNLOCKED (1): cut scenes at FRAME RATE.
 static int game_fps() {
+#if defined(KZ_HEADLESS) && !defined(KZ_UPSTREAM_GPU)
+    return 30; // emulate the console clock without a window
+#elif defined(KZ_HEADLESS)
+    const PortSettings p = port_settings();
+    const bool fmv = p.fps != 30 && movie_video_active();
+    if (static std::atomic<bool> was_fmv{ false }; was_fmv.exchange(fmv) != fmv)
+        kz_log("frame rate: %s", fmv ? "30 for FMV playback" : "as chosen again");
+    return fmv ? 30 : p.fps;
+#else
     const PortSettings p = port_settings(); static std::atomic<u64> last_cut{ 0 }; const u64 now = GetTickCount64(); if (p.cut_fps == 30 && p.fps != 30 && kbm_cut_scene()) last_cut = now;
     const bool cut = p.cut_fps == 30 && p.fps != 30 && now - last_cut < 2000; if (static std::atomic<bool> was{ false }; was.exchange(cut) != cut) kz_log("frame rate: %s", cut ? "30 for a cut scene" : "as chosen again"); return cut ? 30 : p.fps;
+#endif
 }
 static PPU_FUNC(interrupt_main) {
     for (u64 seen = vblanks;;) {
         if (u64 s = vblank_skip.exchange(0); s > seen) seen = s;
+#ifdef KZ_HEADLESS
+        while (!vblank_event.exchange(false)) vblank_event.wait(false);
+#else
         WaitForSingleObject(vblank_event, INFINITE);
+#endif
         u32 f; std::vector<u32> us; { std::lock_guard g(intr_lock); f = pending_flips; pending_flips = 0; us.swap(pending_user); }
         while (f--) call1(ctx, h_flip, 1);
         for (u32 u : us) { timeline("user handler", u); call1(ctx, h_user, u); timeline("handler done", u); }
@@ -98,13 +135,59 @@ static PPU_FUNC(interrupt_main) {
 // When the monitor has a fixed refresh at that rate or at a whole multiple of it, the blank follows the monitor's own (display_sync.cpp): every frame is
 // then shown for the same number of refreshes. Otherwise (a variable refresh shows frames as they come), and for KZ_FPS=240 and runs without a window, an even timer.
 static void vblank_main() {
+#if defined(KZ_HEADLESS) && !defined(KZ_UPSTREAM_GPU)
+    using Clock = std::chrono::steady_clock;
+    const auto step = std::chrono::nanoseconds(1001000000000LL / 60000);
+    auto next = Clock::now();
+    for (;;) {
+        next += step;
+        std::this_thread::sleep_until(next);
+        if (Clock::now() - next > step) next = Clock::now();
+        vblanks++; vblanks.notify_all(); notify_interrupt();
+    }
+#elif defined(KZ_HEADLESS)
+    pthread_setname_np("vertical blank");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    using Clock = std::chrono::steady_clock;
+    auto next = Clock::now();
+    int told_fps = -999;
+    for (;;) {
+        const int fps = game_fps();
+        const bool uncapped = fps == -1;
+        const double hz = !uncapped ? display_hz() : 0.0;
+        const double want = uncapped ? 1000.0 : fps == 0 ? (hz > 1.0 ? hz : 60.0) : fps < 0 ? (hz > 1.0 ? hz / 2.0 : 30.0) : fps == 45 ? 90.0 : fps <= 60 ? 60.0 : double(fps);
+        if (fps != told_fps) {
+            told_fps = fps;
+            kz_log("vblank: target %d fps (%.2f Hz blanks)", fps, fps <= 0 ? want : want * 1000.0 / 1001.0);
+        }
+        const double step_ns = fps <= 0 ? (1e9 / want) : (1001000000.0 / want);
+        next += std::chrono::nanoseconds(static_cast<long long>(std::llround(step_ns)));
+        const auto now = Clock::now();
+        if (next > now) {
+            if (uncapped) {
+                std::this_thread::sleep_until(next);
+            } else {
+                const auto spin = std::chrono::microseconds(500);
+                if (next - now > spin) std::this_thread::sleep_until(next - spin);
+                while (Clock::now() < next) {
+#if defined(__aarch64__)
+                    asm volatile("yield");
+#endif
+                }
+            }
+        } else if (now - next > std::chrono::milliseconds(250)) {
+            next = now;
+        }
+        vblanks++; vblanks.notify_all(); notify_interrupt();
+    }
+#else
     SetThreadDescription(GetCurrentThread(), L"vertical blank"); timeBeginPeriod(1); static const bool follow = [] { const char* e = getenv("KZ_DISPLAY_SYNC"); return e ? *e != '0' : !getenv("KZ_NO_WINDOW"); }(); // KZ_DISPLAY_SYNC=1: the main monitor's, also without a window (measurements)
     const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); const double ntsc = f.QuadPart * 1001.0 / 60000.0; double next = (double)t.QuadPart; bool following = false;
     for (;;) {
         const int fps = game_fps(); const bool uncapped = fps == -1; bool sync = false; const double hz = follow && !uncapped ? display_follow(&sync) : 0, want = uncapped ? 1000 : fps == 0 ? (hz ? hz : 60) : fps < 0 ? (hz ? hz / 2 : 30) : fps == 45 ? 90 : fps <= 60 ? 60 : fps; // blanks a second (the engine counts two of them at 30 and 45)
         int every = 0; if (sync) { const double q = hz / want; const int r = (int)std::lround(q); if (r >= 1 && std::fabs(q - r) < 0.006 * r) every = r; }
-        if (every) { bool ok = true; for (int i = 0; i < every && ok; i++) ok = display_wait(); if (ok) { if (!following) kz_log("display: frames follow the monitor, one engine blank every %d refreshes", every); following = true; QueryPerformanceCounter(&t); next = (double)t.QuadPart; vblanks++; vblanks.notify_all(); SetEvent(vblank_event); continue; } }
+        if (every) { bool ok = true; for (int i = 0; i < every && ok; i++) ok = display_wait(); if (ok) { if (!following) kz_log("display: frames follow the monitor, one engine blank every %d refreshes", every); following = true; QueryPerformanceCounter(&t); next = (double)t.QuadPart; vblanks++; vblanks.notify_all(); notify_interrupt(); continue; } }
         if (following) kz_log("display: frames keep to a timer at %.2f Hz", fps <= 0 ? want : want * 1000.0 / 1001.0); following = false;
         next += fps <= 0 ? f.QuadPart / want : ntsc * 60.0 / want;
         for (bool slept = false;;) { // a high resolution timer ends at most 0.5 ms late: it takes all but the last 0.6 ms, which are spun
@@ -113,8 +196,9 @@ static void vblank_main() {
             if (ms > 0.7 && !slept && timer) { LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((ms - 0.6) * 10000); if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE); slept = true; } else YieldProcessor();
         }
         if (t.QuadPart - next > f.QuadPart) next = (double)t.QuadPart;  // resumed after a long stall
-        vblanks++; vblanks.notify_all(); SetEvent(vblank_event);
+        vblanks++; vblanks.notify_all(); notify_interrupt();
     }
+#endif
 }
 
 // ---- command queue
@@ -134,6 +218,7 @@ u32 gcm_report_ea(u32 dma, u32 off) {
     if (dma == 0xBAD68000 || dma == 0xFEED0001) { u32 e = gcm_io_to_ea(off); if (!e) kz_fatal(nullptr, "report at unmapped IO offset %08X", off); return e; }
     kz_fatal(nullptr, "unknown report dma %08X", dma);
 }
+#ifndef KZ_HEADLESS
 u64 gcm_time_ns() { LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t); return (u64)(t.QuadPart / f.QuadPart) * 1000000000ull + (u64)(t.QuadPart % f.QuadPart) * 1000000000ull / f.QuadPart; }
 void timeline(const char* what, u32 a, u32 b) { // kept in memory and written once the last frame is over, so that it disturbs little
     static std::atomic<u64> start{ ~0ull }; static const bool by_file = [] { const char* e = getenv("KZ_TIMELINE"); if (!e) return false; if (!strchr(e, '/')) { start = strtoull(e, nullptr, 10); return false; }
@@ -143,15 +228,18 @@ void timeline(const char* what, u32 a, u32 b) { // kept in memory and written on
     if (f >= from && f < from + count) { u32 k = n++; if (k < MAX) ev[k] = { gcm_time_ns(), what, a, b }; return; }
     if (f >= from + count + 2 && !done.exchange(true)) std::thread([] { u32 m = std::min(n.load(), MAX); std::sort(ev, ev + m, [](const E& x, const E& y) { return x.t < y.t; }); std::string o; for (u32 k = 0; k < m; k++) { char b[128]; snprintf(b, sizeof b, "timeline %7.3f ms  (+%6.3f) %-14s %08X %08X\n", (ev[k].t - ev[0].t) / 1e6, k ? (ev[k].t - ev[k - 1].t) / 1e6 : 0.0, ev[k].what, ev[k].a, ev[k].b); o += b; } fputs(o.c_str(), stderr); kz_log("timeline: %u events", m); }).detach();
 }
+#endif
 static void store_label(u32 ea, u32 v) { std::atomic_ref<u32>(*(u32*)P(ea)).store(bs(v), std::memory_order_seq_cst); }
 static void release(u32 ea, u32 v) { if (!rsx_release(ea, v)) store_label(ea, v); }
 static std::atomic<u32> flip_now{ 0 };                                  // cellGcmSetFlipImmediate: buffer + 1, shown by the queue thread without waiting for queued commands
 static void do_flip(u32 id) {
+#ifndef KZ_HEADLESS
     if (static const bool lat = getenv("KZ_LATENCY") || getenv("KZ_PRESENT_LOG"); lat) { LARGE_INTEGER q; QueryPerformanceCounter(&q); kz_log("lat flip %lld", q.QuadPart); }
+#endif
     timeline("flip", id); if (flip_mode == 1) { u64 v = vblanks; vblanks.wait(v); }
     rsx_flip(bufs[id & 7].offset, bufs[id & 7].pitch, bufs[id & 7].w, bufs[id & 7].h);
     release(LABELS + 0x10, 0);                                           // label 1: the driver clears it when a flip completes; the engine waits on it
-    flips++; { std::lock_guard g(intr_lock); pending_flips++; } SetEvent(vblank_event);
+    flips++; { std::lock_guard g(intr_lock); pending_flips++; } notify_interrupt();
     if (static const bool watch = getenv("KZ_IOWATCH") != nullptr; watch && flips % 300 == 0) { // temporary: does the table of mapped main memory change?
         static std::vector<u16> was; std::vector<u16> now(4096 + 512); for (u32 i = 0; i < 4096 + 512; i++) now[i] = ld16(P(IO_TABLE + (i < 4096 ? i * 2 : 0x4000 + (i - 4096) * 2)));
         if (!was.empty() && now != was) { std::string t; for (u32 i = 0; i < now.size(); i++) if (now[i] != was[i]) { char b[48]; snprintf(b, sizeof b, " %s%03X:%04X->%04X", i < 4096 ? "ea" : "io", i < 4096 ? i : i - 4096, was[i], now[i]); t += b; } kz_log("IOWATCH flip %llu:%s", (unsigned long long)flips.load(), t.c_str()); }
@@ -160,12 +248,12 @@ static void do_flip(u32 id) {
 static bool aside_held; // see "the end of a frame, set aside": a flip of its own comes first
 static void immediate() { if (aside_held) return; if (u32 b = flip_now.load(std::memory_order_relaxed)) { flip_now = 0; do_flip(b - 1); } }
 static void idle_tick() { rsx_tick(RSX_IDLE); immediate(); }
-static void user_signal(u32 v) { timeline("user signal", v); { std::lock_guard g(intr_lock); pending_user.push_back(v); } SetEvent(vblank_event); }
+static void user_signal(u32 v) { timeline("user signal", v); { std::lock_guard g(intr_lock); pending_user.push_back(v); } notify_interrupt(); }
 // The queue waits for SPU jobs several times per frame, and the frame waits for the queue: with processors to spare it stays awake for a few milliseconds.
 static void queue_pause(u32 n, u64& since) {
     static const bool spare = cpu_count() >= 12; if (n < 4000) { _mm_pause(); if (n == 1) since = gcm_time_ns(); return; }
     if (spare && gcm_time_ns() - since < 6000000) { for (int i = 0; i < 32; i++) _mm_pause(); return; }
-    if (n < 8000) SwitchToThread(); else sleep_us(400);
+    if (n < 8000) std::this_thread::yield(); else sleep_us(400);
 }
 static void poll_aside(); static void aside_stats();
 static void method(u32 m, u32 v) {
@@ -237,7 +325,12 @@ static void need_aside() { // the next frame has come to something that must not
 }
 static void fifo_main() {
     // The engine and the GPU both wait for this thread, so it comes before the others.
+#ifdef KZ_HEADLESS
+    u32 ret = ~0u, get = 0, last_put = ~0u, wait = 0; u64 since = 0;
+    thread_critical(); rsx_user_signal = user_signal; rsx_need_aside = need_aside;
+#else
     u32 ret = ~0u, get = 0, last_put = ~0u, wait = 0; u64 since = 0; thread_critical(); { const char* e = getenv("KZ_QPRIO"); SetThreadPriority(GetCurrentThread(), e ? atoi(e) : THREAD_PRIORITY_HIGHEST); } rsx_user_signal = user_signal; rsx_need_aside = need_aside;
+#endif
     auto rd = [](u32 io) { u32 e = gcm_io_to_ea(io); if (!e) kz_fatal(nullptr, "gpu: command fetch from unmapped IO offset %08X", io); return ld32(P(e)); };
     for (u32 idle = 0;;) {
         immediate(); poll_aside(); u32 put = bs(ctl(0).load(std::memory_order_acquire));
@@ -275,10 +368,12 @@ static PPU_FUNC(segment_full) {
     u32 cx = A32(0), cur = ld32(P(cx + 8)), half = cmd_size / 2, seg = cur - cmd_begin >= half ? 1 : 0, next = cmd_begin + (seg ^ 1) * half;
     u32 io = ld16(P(IO_TABLE + (next >> 20) * 2)) << 20 | (next & 0xFFFFF);
     st32(P(cur), 0x20000000 | io); std::atomic_thread_fence(std::memory_order_seq_cst); ctl(0).store(bs(io));
-    for (u32 i = 0;; i++) { u32 g = bs(ctl(4).load()), lo = io, hi = io + half; if (!(g > lo && g < hi)) break; if (i < 2000) _mm_pause(); else Sleep(0); }
+    for (u32 i = 0;; i++) { u32 g = bs(ctl(4).load()), lo = io, hi = io + half; if (!(g > lo && g < hi)) break; if (i < 2000) _mm_pause(); else std::this_thread::yield(); }
     st32(P(cx), next); st32(P(cx + 4), next + half - 4); st32(P(cx + 8), next); ctx.r[3] = 0;
 }
 HLE(_cellGcmInitBody) { // (context**, command size, io size, io address)
+    if (!A32(0) || A32(1) < 0x4000 || A32(1) > A32(2) || (A32(2) | A32(3)) & 0xfffff ||
+        A32(2) > 0x20000000 || A(3) > (1ull << 32) - A32(2)) RET(0x802100FF);
     if (up.exchange(true)) kz_fatal(&ctx, "cellGcmInit called twice");
     mem_commit(LOCAL, LOCAL_SIZE); mem_commit(DRV, DRV_SIZE);
     memset(P(IO_TABLE), 0xFF, 0x4000 + 512 * 2);
@@ -289,7 +384,9 @@ HLE(_cellGcmInitBody) { // (context**, command size, io size, io address)
     u32 cx = DRV + 0x100; st32(P(cx), cmd_begin + 0x1000); st32(P(cx + 4), cmd_begin + cmd_size / 2 - 4); st32(P(cx + 8), cmd_begin + 0x1000); st32(P(cx + 12), native_descriptor(segment_full));
     st32(P(cmd_begin), 0x20000000 | 0x1000); ctl(0).store(bs(0x1000u)); // the driver keeps the first 4 KB for its own setup
     st32(P(A(0)), cx);
+#ifndef KZ_HEADLESS
     vblank_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+#endif
     rsx_init(); std::thread(fifo_main).detach(); std::thread(vblank_main).detach();
     thread_start(thread_new(native_descriptor(interrupt_main), 0, 1, 0x10000, "gcm interrupts", false));
     kz_log("gcm: command buffer %08X (%u KB), io %u MB, local %08X (%u MB)", cmd_begin, cmd_size >> 10, io_size >> 20, LOCAL, LOCAL_SIZE >> 20); RET(OK);
@@ -309,7 +406,12 @@ HLE(cellGcmMapMainMemory) { // (address, size, offset*): first free run of IO sp
 }
 HLE(cellGcmUnmapIoAddress) { RET(unmap_io(A32(0))); }
 HLE(cellGcmUnmapEaIoAddress) { u16 i = ld16(P(IO_TABLE + (A32(0) >> 20) * 2)); RET(i == 0xFFFF ? 0x802100FF : unmap_io((u32)i << 20)); }
+#ifdef KZ_HEADLESS
+static std::atomic<u32> debug_level{1};
+HLE(cellGcmSetDebugOutputLevel) { if (A32(0) >= 1 && A32(0) <= 3) debug_level = A32(0); }
+#else
 HLE(cellGcmSetDebugOutputLevel) {}
+#endif
 
 // ---- display
 HLE(cellGcmSetDisplayBuffer) { // (id, offset, pitch, width, height)
@@ -329,15 +431,59 @@ HLE(_cellGcmSetFlipCommand) { // (context*, id)
     st32(P(cur), 1 << 18 | M_FLIP); st32(P(cur + 4), id); st32(P(cx + 8), cur + 8); RET(OK);
 }
 // Tiling and depth-culling hints describe how the RSX stores surfaces. The renderer keeps surfaces as images, so they are only recorded.
+#ifdef KZ_HEADLESS
+// Keep the console's binding state separate from the untiled host attachment.
+namespace {
+struct Tile { u32 location, offset, size, pitch, compression, base, bank; bool bound; };
+struct Zcull { u32 offset, width, height, start; bool bound; };
+Tile tiles[15]{};
+Zcull zculls[8]{};
+std::mutex binding_lock;
+constexpr u32 invalid_value = 0x80210003;
+}
+HLE(cellGcmSetTileInfo) {
+    if (A32(0) >= std::size(tiles) || A32(6) >= 2048 || A32(7) >= 4) RET(invalid_value);
+    if (((A32(2) | A32(3)) & 0xffff) || (A32(4) & 255)) RET(0x80210004);
+    if (A32(1) > 1 || (A32(5) && (A32(5) < 7 || A32(5) > 12))) RET(0x80210002);
+    std::lock_guard guard(binding_lock);
+    auto& tile = tiles[A32(0)];
+    tile = {A32(1),A32(2),A32(3),A32(4),A32(5),A32(6),A32(7),tile.bound};
+    if (debug_level > 1) kz_log("tile %u: offset %08X size %08X", A32(0),tile.offset,tile.size);
+    RET(OK);
+}
+static u32 bind_tile(u32 i, bool on) {
+    if (i >= std::size(tiles)) return invalid_value;
+    std::lock_guard guard(binding_lock); tiles[i].bound = on; return OK;
+}
+HLE(cellGcmBindTile) { RET(bind_tile(A32(0),true)); }
+HLE(cellGcmUnbindTile) { RET(bind_tile(A32(0),false)); }
+HLE(cellGcmBindZcull) {
+    if (A32(0) >= std::size(zculls)) RET(invalid_value);
+    std::lock_guard guard(binding_lock);
+    zculls[A32(0)] = {A32(1),A32(2),A32(3),A32(4),true}; RET(OK);
+}
+HLE(cellGcmUnbindZcull) {
+    if (A32(0) >= std::size(zculls)) RET(invalid_value);
+    std::lock_guard guard(binding_lock); zculls[A32(0)].bound = false; RET(OK);
+}
+#else
 HLE(cellGcmSetTileInfo) { kz_log("tile %u: location %u offset %08X size %08X pitch %u comp %u", A32(0), A32(1), A32(2), A32(3), A32(4), A32(5)); RET(OK); }
 HLE(cellGcmBindTile) { RET(OK); }
 HLE(cellGcmUnbindTile) { RET(OK); }
 HLE(cellGcmBindZcull) {}
 HLE(cellGcmUnbindZcull) {}
+#endif
 // Reads how many pixels of an object were visible (1.29: sub_4FAA0, object and number of the query). The engine relies on the GPU's work on a frame being complete when its label is
+#if !defined(KZ_HEADLESS) || defined(KZ_UPSTREAM_GPU)
 // there; as the label now comes earlier (gpu/state.cpp, "Labels that only say ..."), this waits for the one result it wants.
+#ifdef KZ_HEADLESS
+static void call_orig_0004FAA0(PPUContext& ctx, u8* base) { static PPUFunc* f = kz_game_orig("orig_0004FAA0"); if (f) f(ctx, base); else kz_fatal(&ctx, "missing orig_0004FAA0"); }
+#else
 PPU_FUNC(orig_0004FAA0);
+#define call_orig_0004FAA0 orig_0004FAA0
+#endif
 PPU_FUNC(sub_0004FAA0) {
     if (A32(1) != 2055) { const u32 o = ld32(P(A32(0) + 960)), p = ld32(P(o + 80)) & 1; rsx_report_wait(ld32(P(o + 108)) + (A32(1) + 1027 * p) * 16); }
-    orig_0004FAA0(ctx, base);
+    call_orig_0004FAA0(ctx, base);
 }
+#endif

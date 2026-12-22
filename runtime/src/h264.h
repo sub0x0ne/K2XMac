@@ -1,4 +1,4 @@
-// H.264 through the decoder that is part of Windows (Media Foundation). Input is one access unit at a time with start codes.
+// H.264 through Media Foundation on Windows or VideoToolbox on macOS. Input is one access unit at a time with start codes.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +12,7 @@ class H264Decoder {
 public:
     H264Decoder(); ~H264Decoder();
     const char* open();                                                       // nullptr, or what went wrong
-    const char* decode(const uint8_t* d, size_t n, uint64_t tag, const std::function<void(Picture&&)>& out); // pictures arrive in display order, some access units later
+    const char* decode(const uint8_t* d, size_t n, uint64_t tag, const std::function<void(Picture&&)>& out); // Media Foundation reorders; on macOS the service reorders using PTS
     const char* finish(const std::function<void(Picture&&)>& out);            // delivers what is left; the next access unit starts a new sequence
 private:
     struct State; std::unique_ptr<State> s_;

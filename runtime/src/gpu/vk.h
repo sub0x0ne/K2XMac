@@ -32,7 +32,7 @@ struct Device {
     VkInstance inst; VkPhysicalDevice phys; VkDevice dev; VkQueue queue; u32 family;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceFeatures feat; VkPhysicalDeviceMemoryProperties mem;
     VkFormat depth24;                                                  // D24S8, or D32F+S8 where the former does not exist
-    bool eds = false, conditional = false;
+    bool eds = false, conditional = false, triangle_fans = true;
     bool depth_general = false;                                        // AMD cards (KZ_DEPTH_GENERAL=0 or 1 decides otherwise): the depth and stencil surfaces stay in VK_IMAGE_LAYOUT_GENERAL. See image_layout
     bool view_lists = false;                                           // images that are viewed with a second format name it (VK_KHR_image_format_list). AMD cards; KZ_VIEW_LISTS=0 or 1 decides otherwise. See image_create
     PFN_vkCmdSetCullModeEXT SetCullMode; PFN_vkCmdSetFrontFaceEXT SetFrontFace; PFN_vkCmdSetPrimitiveTopologyEXT SetPrimitiveTopology;
@@ -133,4 +133,8 @@ extern VkDescriptorSetLayout set_state, set_tex, set_capture; extern VkPipelineL
 extern VkDescriptorSet state_set;
 extern u64 stat_waits, stat_wait_us;                                   // times the front end had to wait for the GPU
 void set_window_title(const char* s);
+#ifdef __APPLE__
+void vk_set_metal_layer(void* layer, void (*set_title)(const char*) = nullptr);
+void vk_metal_layer_resized();
+#endif
 }

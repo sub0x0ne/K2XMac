@@ -81,5 +81,5 @@ the memory that registers point to when the program stops.
 - The menu music differs from the PS3 recording in mix and polarity. It comes from the engine's own synthesizer on the SPU, not from this code; not analysed.
 - Parental, network and PSN error numbers as said above; sizes and version fields of the decoder queries, which the player does not read.
 - The save indicator icon and the trophy notice need the renderer.
-- Not implemented, because no code in the executable calls them: cellHttp (12 functions), six socket functions, `cellGcmSortRemapEaIoAddress`, `_cellGcmFunc15`,
+- Not implemented by the Windows target, because no code in the executable calls them (see [macOS service coverage](MACOS.md#native-service-coverage) for the headless offline implementations): cellHttp (12 functions), six socket functions, `cellGcmSortRemapEaIoAddress`, `_cellGcmFunc15`,
   `sys_prx_register_library`. `cellGcmSetFlipImmediate` (one caller, 0x38FC50) belongs to gcm.cpp. Each stops the program with its name.
