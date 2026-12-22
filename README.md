@@ -10,6 +10,18 @@ It is not a PS3 emulator: Killzone 2's original PowerPC (PPU) and SPU code is st
 
 ---
 
+## Screenshots
+
+Running natively on Apple Silicon at 1440p / locked 60 fps with GPU compute post-processing and the in-game performance monitor enabled:
+
+![Killzone 2 running on macOS Apple Silicon — Corinth River at 60 fps](docs/images/gameplay-1.jpg)
+
+| | |
+|---|---|
+| ![Killzone 2 running on macOS Apple Silicon — interior volumetric lighting at 60 fps](docs/images/gameplay-2.jpg) | ![Killzone 2 running on macOS Apple Silicon — in-engine character cutscene at 60 fps](docs/images/gameplay-3.jpg) |
+
+---
+
 ## Highlights of the macOS Build
 
 - **Native ARM64 Static Recompilation:** PPU and SPU workloads compile to native Apple Silicon code (`Clang` + `SIMDe` + ARM64 FP/SPU shims), with `PPU_ORIG` hook exports (`tools/ppurecomp/hooks_mac.txt`) enabling runtime hooks cleanly across `dlopen`.
@@ -29,6 +41,10 @@ It is not a PS3 emulator: Killzone 2's original PowerPC (PPU) and SPU code is st
 ## Native macOS Launcher
 
 Launching **`K2XMac.app`** (or running `kz_headless` with no arguments / `--launcher`) opens a native Cocoa configuration dialog before starting the game:
+
+<p align="center">
+  <img src="docs/images/launcher.jpg" alt="Killzone 2 — K2XMac native macOS launcher" width="520" />
+</p>
 
 ### Video Options
 | Option | Values | Notes |
@@ -90,7 +106,13 @@ Additional runtime telemetry observed across multi-minute sessions (9,000–15,0
 ## Quick Start (`K2XMac.app`)
 
 1. Download **`K2XMac-1.1.1-arm64.zip`** from [Releases](../../releases/latest), unzip it, and move `K2XMac.app` to `/Applications` (or any folder).
-2. If macOS Gatekeeper blocks the ad-hoc signed app on first open, clear quarantine once:
+2. If macOS Gatekeeper blocks the ad-hoc signed app on first open, allow it once via **System Settings → Privacy & Security → Security → Open Anyway**:
+
+   <p>
+     <img src="docs/images/gatekeeper-open-anyway.jpg" alt="macOS System Settings Privacy & Security — click Open Anyway for K2XMac" width="560" />
+   </p>
+
+   Or clear quarantine from Terminal:
    ```sh
    xattr -dr com.apple.quarantine /Applications/K2XMac.app
    ```
