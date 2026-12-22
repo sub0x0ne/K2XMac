@@ -2,6 +2,9 @@
 // AppKit publishes events on the main thread; the guest polls from FpPadThread.
 #include "hle.h"
 #include "pad_input.h"
+#if defined(KZ_UPSTREAM_GPU) || !defined(KZ_HEADLESS)
+#include "port_settings.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -17,7 +20,12 @@ struct Sources {
     bool open=false, focused=false;
     u32 held=0, tapped=0;
     PadState pad{}, pending{};
+    macpad::RumbleSink rumble=nullptr;
 } input;
+
+void rumble_off(macpad::RumbleSink fn) {
+    if (fn) fn(0, 0);
+}
 
 // Keyboard axes override only the axis currently being driven. Opposite
 // directions cancel. Controller values resume when both keys are released.
@@ -54,16 +62,28 @@ PadState poll() {
 }
 namespace macpad {
 void window(bool open) {
-    std::lock_guard guard(lock);
-    input={}; input.open=open;
+    RumbleSink fn = nullptr;
+    {
+        std::lock_guard guard(lock);
+        fn = input.rumble;
+        input={}; input.open=open; input.rumble=fn;
+    }
+    if (!open) rumble_off(fn);
 }
 void focus(bool active) {
-    std::lock_guard guard(lock);
-    input.focused=active && input.open;
-    if (!input.focused) {
-        input.held=input.tapped=0;
-        input.pad={}; input.pending={};
+    RumbleSink fn = nullptr;
+    bool stop = false;
+    {
+        std::lock_guard guard(lock);
+        input.focused=active && input.open;
+        if (!input.focused) {
+            input.held=input.tapped=0;
+            input.pad={}; input.pending={};
+            fn = input.rumble;
+            stop = true;
+        }
     }
+    if (stop) rumble_off(fn);
 }
 void key(Key k,bool down) {
     std::lock_guard guard(lock);
@@ -84,8 +104,17 @@ void controller(const PadState& state) {
     input.pad=state;
 }
 void disconnect() {
+    RumbleSink fn = nullptr;
+    {
+        std::lock_guard guard(lock);
+        input.pad={}; input.pending={};
+        fn = input.rumble;
+    }
+    rumble_off(fn);
+}
+void rumble_sink(RumbleSink fn) {
     std::lock_guard guard(lock);
-    input.pad={}; input.pending={};
+    input.rumble = fn;
 }
 }
 HLE(cellPadInit) {
@@ -97,9 +126,14 @@ HLE(cellPadInit) {
     RET(OK);
 }
 HLE(cellPadEnd) {
-    std::lock_guard guard(lock);
-    ports=0; input.tapped=0; input.pending={};
-    for (auto& setting : settings) setting=0;
+    macpad::RumbleSink fn = nullptr;
+    {
+        std::lock_guard guard(lock);
+        ports=0; input.tapped=0; input.pending={};
+        for (auto& setting : settings) setting=0;
+        fn = input.rumble;
+    }
+    rumble_off(fn);
     RET(OK);
 }
 HLE(cellPadSetPortSetting) {
@@ -119,11 +153,11 @@ HLE(cellPadGetInfo2) {
     for (u32 i=0;i<7;++i) st32(P(o+40+4*i),settings[i]);
     if (input.open) {
         st32(P(o+4),1); st32(P(o+12),1);
-        // Standard PS3 pad with pressure data, sensor mode (Sixaxis), and
-        // high-precision sticks. Always advertise sensor mode (bit 2 = 0x04)
-        // on connect because Killzone 2 caches device_capability once when
-        // port 0 connects; pads without hardware sensors use the L1+R1 tilt fallback.
-        st32(P(o+68),0x0f);
+        // Standard PS3 pad with pressure data, sensor mode (Sixaxis),
+        // high-precision sticks, and actuator/rumble support. Always advertise
+        // sensor mode (bit 2 = 0x04) and actuator (bit 4 = 0x10) on connect
+        // because Killzone 2 caches device_capability once when port 0 connects.
+        st32(P(o+68),0x1f);
     }
     RET(OK);
 }
@@ -142,11 +176,28 @@ HLE(cellPadGetData) {
     st32(P(o), 24); for (int i = 0; i < 24; i++) st16(P(o + 4 + i * 2), b[i]); RET(OK);
 }
 HLE(cellPadSetActDirect) {
-    std::lock_guard guard(lock);
-    if (!ports) RET(uninitialized);
-    if (A32(0)>=ports) RET(bad_parameter);
-    if (A32(0) || !input.open) RET(no_device);
-    RET(0x80121108); // unsupported; input-only pad
+    u8 small_motor = 0, large_motor = 0;
+    macpad::RumbleSink fn = nullptr;
+    {
+        std::lock_guard guard(lock);
+        if (!ports) RET(uninitialized);
+        const u32 port = A32(0), param = A32(1);
+        if (port >= ports || !param) RET(bad_parameter);
+        if (port || !input.open) RET(no_device);
+        const u8* p = P(param);
+#if defined(KZ_UPSTREAM_GPU) || !defined(KZ_HEADLESS)
+        const bool enabled = input.focused && port_settings().vibration;
+#else
+        const bool enabled = input.focused;
+#endif
+        if (enabled) {
+            small_motor = p[0] ? 1 : 0;
+            large_motor = p[1];
+        }
+        fn = input.rumble;
+    }
+    if (fn) fn(small_motor, large_motor);
+    RET(OK);
 }
 HLE(cellKbInit) { RET(OK); }
 HLE(cellKbEnd) { RET(OK); }
@@ -155,4 +206,11 @@ HLE(cellMouseInit) { RET(OK); }
 HLE(cellMouseEnd) { RET(OK); }
 HLE(cellMouseGetInfo) { u32 o = A32(0); memset(P(o), 0, 12 + 127 * 5); st32(P(o), 127); RET(OK); }
 bool pad_xbox_prompts() { return false; }
-void pad_rumble_stop() {}
+void pad_rumble_stop() {
+    macpad::RumbleSink fn = nullptr;
+    {
+        std::lock_guard guard(lock);
+        fn = input.rumble;
+    }
+    rumble_off(fn);
+}

@@ -92,7 +92,7 @@ bool window_paused() { return paused.load(); }
     // A guest can block indefinitely without flipping. Don't join it on the
     // UI thread or tear down the layer underneath an active FIFO. Automatic
     // completion uses -close, which bypasses this user-close callback.
-    if (self.boot) std::_Exit(0);
+    if (self.boot) { mac_input_stop(); std::_Exit(0); }
     // Preview: let its loop finish the in-flight drawable before releasing the layer.
     closing.store(true);
     return NO;

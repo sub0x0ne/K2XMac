@@ -447,8 +447,9 @@ static constexpr u32 COLOR_R[] = { 0, 2, 3, 4 }, COLOR_H[] = { 0, 4, 6, 8 }; // 
 
 Words Fp::run() {
     for (u32 t = 0; t < 16; t++) if (info.tex_mask >> t & 1 && opt.tex[t] & TK_SCALE) unnorm.push_back(t);
-    u32 nc = (u32)(buf.size() + unnorm.size()) + (opt.stipple ? 8 : 0); Words members{ v_f[4], v_f[4] }, offs{ 0, 16 };
+    u32 nc = (u32)(buf.size() + unnorm.size()), pattern = 0; Words members{ v_f[4], v_f[4] }, offs{ 0, 16 };
     if (nc) { members.push_back(array(v_f[4], nc, 16)); offs.push_back(32); }
+    if (opt.stipple) { pattern = (u32)members.size(); members.push_back(array(v_u[4], 8, 16)); offs.push_back(32 + nc * 16); }
     ubo = block(spv::StorageClassUniform, members, offs, SET_STATE, B_FS);
     for (u32 q = 0; q * 16 < info.size; q++) { Inst i(code + q * 16); flow |= i.op >= 0x40; q += i.has_const; }
     if (flow && info.kill) killed_var = local_var(t_bool, boolean(false));
@@ -506,8 +507,10 @@ Words Fp::run() {
     }
     if (opt.stipple) { // row = y mod 32, the highest bit of a row is its leftmost pixel; counted in unscaled pixels from the top left
         Id p[2]; for (int c = 0; c < 2; c++) { Id v = mul(coord(c), ext(GLSLstd450FAbs, t_f32, { uni(0, c) })); p[c] = op(spv::OpBitwiseAnd, t_u32, { op(spv::OpConvertFToU, t_u32, { v }), u(31) }); }
-        Id slot = op(spv::OpIAdd, t_u32, { op(spv::OpShiftRightLogical, t_u32, { p[1], u(2) }), u((u32)(buf.size() + unnorm.size())) });
-        Id row = op(spv::OpBitcast, t_u32, { load(t_f32, chain(spv::StorageClassUniform, t_f32, ubo, { u(2), slot, op(spv::OpBitwiseAnd, t_u32, { p[1], u(3) }) })) });
+        // Whole numbers at fixed places, chosen by selects: avoids computed uniform-block float indexing issues during LOD transitions.
+        Id rows[32], on[5]; for (u32 q = 0; q < 8; q++) { Id v = load(v_u[4], chain(spv::StorageClassUniform, v_u[4], ubo, { u(pattern), u(q) })); for (u32 c = 0; c < 4; c++) rows[q * 4 + c] = extract(t_u32, v, c); }
+        for (u32 b = 0; b < 5; b++) { on[b] = op(spv::OpINotEqual, t_bool, { op(spv::OpBitwiseAnd, t_u32, { p[1], u(1u << b) }), u(0) }); for (u32 r = 0; r < 16u >> b; r++) rows[r] = op(spv::OpSelect, t_u32, { on[b], rows[r * 2 + 1], rows[r * 2] }); }
+        const Id row = rows[0];
         Id bit = op(spv::OpBitwiseAnd, t_u32, { op(spv::OpShiftRightLogical, t_u32, { row, op(spv::OpISub, t_u32, { u(31), p[0] }) }), u(1) }); kills.push_back(op(spv::OpIEqual, t_bool, { bit, u(0) }));
     }
     Id k = killed_var ? load(t_bool, killed_var) : 0; for (Id x : kills) k = k ? op(spv::OpLogicalOr, t_bool, { k, x }) : x;

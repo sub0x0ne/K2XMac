@@ -3,3 +3,4 @@
 7A84E0 job commands: an input filled by a transfer list (the skeleton of an animation job is not kept for the next job: game_fixes.cpp)
 4DCD38 particles: (re)starts a particle system
 9BC6C0 sound: starts the job that mixes the voices
+6977E0 camera: per drawn frame (just-in-time input delay reduction: game_fixes.cpp)

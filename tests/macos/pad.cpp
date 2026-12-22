@@ -24,7 +24,7 @@ int main() {
     CHECK(update()==0x80121107);
     window(true); focus(true);
     CHECK(call("cellPadGetInfo2",{info})==0 && status(4)==1 && status(12)==1);
-    CHECK(status(16)==0 && (status(68)&0x10)==0 && (status(68)&4)==4);
+    CHECK(status(16)==0 && (status(68)&0x10)==0x10 && (status(68)&4)==4);
     CHECK(call("cellPadSetPortSetting",{0,6})==0);
     CHECK(call("cellPadGetInfo2",{info})==0 && status(40)==6);
     CHECK(call("cellPadGetData",{1,data})==0x80121107);
@@ -71,6 +71,28 @@ int main() {
     key(Key::WalkRight,true); key(Key::Square,true);
     disconnect();
     CHECK(update()==0 && !button(2) && button(3)==128 && button(6)==255 && button(7)==128 && button(19)==0);
+    // Rumble / actuator routing (cellPadSetActDirect + stop on blur/disconnect/end).
+    static uint8_t last_small = 0, last_large = 0;
+    static int rumble_calls = 0;
+    rumble_sink([](uint8_t s, uint8_t l) { last_small = s; last_large = l; ++rumble_calls; });
+    constexpr u32 act = 0x22000;
+    g_mem[act] = 1; g_mem[act + 1] = 200;
+    CHECK(call("cellPadSetActDirect", {0, act}) == 0 && last_small == 1 && last_large == 200);
+    g_mem[act] = 5; g_mem[act + 1] = 0; // small motor normalizes nonzero to 1
+    CHECK(call("cellPadSetActDirect", {0, act}) == 0 && last_small == 1 && last_large == 0);
+    CHECK(call("cellPadSetActDirect", {1, act}) == 0x80121107); // port 1 disconnected
+    CHECK(call("cellPadSetActDirect", {7, act}) == 0x80121104); // out of range
+    CHECK(call("cellPadSetActDirect", {0, 0}) == 0x80121104);   // null param
+    focus(false);
+    CHECK(last_small == 0 && last_large == 0);
+    g_mem[act] = 1; g_mem[act + 1] = 180;
+    CHECK(call("cellPadSetActDirect", {0, act}) == 0 && last_small == 0 && last_large == 0); // unfocused stays silent
+    focus(true);
+    CHECK(call("cellPadSetActDirect", {0, act}) == 0 && last_small == 1 && last_large == 180);
+    disconnect();
+    CHECK(last_small == 0 && last_large == 0);
+    CHECK(call("cellPadSetActDirect", {0, act}) == 0 && last_small == 1 && last_large == 180);
+    rumble_sink(nullptr);
     focus(false); focus(true);
     // The guest polls from another thread. Never see a torn pair of stick samples.
     std::thread writer([]{
@@ -84,5 +106,5 @@ int main() {
     window(false);
     CHECK(update()==0x80121107 && !ld32(g_mem+data));
     CHECK(call("cellPadEnd",{})==0 && update()==0x80121103);
-    std::puts("pad: 16 buttons, axes, pressure, sensors, tap, blur, disconnect and concurrent guest reads passed");
+    std::puts("pad: 16 buttons, axes, pressure, sensors, rumble, tap, blur, disconnect and concurrent guest reads passed");
 }

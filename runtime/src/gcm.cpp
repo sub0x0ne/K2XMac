@@ -114,6 +114,84 @@ static int game_fps() {
     const bool cut = p.cut_fps == 30 && p.fps != 30 && now - last_cut < 2000; if (static std::atomic<bool> was{ false }; was.exchange(cut) != cut) kz_log("frame rate: %s", cut ? "30 for a cut scene" : "as chosen again"); return cut ? 30 : p.fps;
 #endif
 }
+// ---- INPUT DELAY: REDUCED, input read just in time (Reflex-style frame pacing, K2XPC 1.0.4)
+// The engine starts a frame when the GPU finishes the last one, reads input for its camera, and submits commands
+// 1-2 ms later. Without JIT pacing, those commands sit waiting until the vertical blank releases the frame.
+// input_soon() waits right before the camera reads input until just before that blank minus the 95th-percentile
+// camera->flip work time and an adaptive safety margin. UNCAPPED, FMV playback, and KZ_JIT=0 skip the wait.
+static std::atomic<u64> game_flip_n{ 0 }; static std::mutex jit_lock;
+static double last_game_flip = 0, last_release = 0, period = 0, camera_at = 0, margin = .6, work[30];
+static u32 works, lates, jit_frames;
+static double mono_ms() {
+    using Clock = std::chrono::steady_clock;
+    static const auto t0 = Clock::now();
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+static bool jit_on() {
+    static const bool off = [] { const char* e = getenv("KZ_JIT"); return e && *e == '0'; }();
+#if defined(KZ_HEADLESS) && !defined(KZ_UPSTREAM_GPU)
+    return false;
+#else
+    return !off && port_settings().direct_input && game_fps() != -1 && !movie_video_active();
+#endif
+}
+static bool jit_log() { static const bool log = getenv("KZ_JIT_LOG") != nullptr; return log; }
+static void jit_blank() {
+    std::lock_guard g(jit_lock);
+    const double now = mono_ms();
+    if (last_release > 0) { const double gap = now - last_release; if (gap > 3 && gap < 60) period = period > 0 ? period * .9 + gap * .1 : gap; }
+    last_release = now;
+    if (camera_at == 0) return;
+    const bool late = last_game_flip < camera_at;
+    lates += late;
+    if (++jit_frames == 60) {
+        margin = lates > 3 ? std::min(margin + .3, 3.0) : lates == 0 ? std::max(margin - .05, .4) : margin;
+        lates = jit_frames = 0;
+    }
+    if (jit_log()) kz_log("jit: %s %.2f ms before the blank, margin %.2f ms", late ? "late, camera" : "flip", now - (late ? camera_at : last_game_flip), margin);
+    camera_at = 0;
+}
+static void jit_game_flip() {
+    std::lock_guard g(jit_lock);
+    const double now = mono_ms();
+    last_game_flip = now;
+    game_flip_n.fetch_add(1, std::memory_order_relaxed);
+    if (camera_at > 0 && now - camera_at < 30) work[works++ % 30] = now - camera_at;
+}
+void input_soon() {
+    static u64 done = ~0ull;
+    const u64 k = game_flip_n.load(std::memory_order_relaxed);
+    if (k == done) return;
+    done = k;
+    double until = 0;
+    if (jit_on()) {
+        std::lock_guard g(jit_lock);
+        const double now = mono_ms();
+        if (period > 0 && works >= 10 && now - last_release < 4 * period) {
+            double w[30];
+            const u32 m = std::min<u32>(works, 30);
+            std::copy(work, work + m, w);
+            std::sort(w, w + m);
+            const double need = w[m * 95 / 100] + margin;
+            double blank = last_release + period;
+            while (blank < now) blank += period;
+            if (blank - need > now + .2 && blank - need - now < period * .8) until = blank - need;
+        }
+    }
+    if (until > 0) {
+        const double d = until - mono_ms();
+        timeline("input wait", (u32)(d * 1000));
+        if (d > .8) {
+            const auto sleep_ns = std::chrono::nanoseconds(s64((d - .45) * 1000000.0));
+            std::this_thread::sleep_for(sleep_ns);
+        }
+        while (mono_ms() < until) _mm_pause();
+        if (jit_log()) kz_log("jit: input %.2f ms later", d);
+    }
+    std::lock_guard g(jit_lock);
+    camera_at = mono_ms();
+}
+
 static PPU_FUNC(interrupt_main) {
     for (u64 seen = vblanks;;) {
         if (u64 s = vblank_skip.exchange(0); s > seen) seen = s;
@@ -127,7 +205,13 @@ static PPU_FUNC(interrupt_main) {
         for (u32 u : us) { timeline("user handler", u); call1(ctx, h_user, u); timeline("handler done", u); }
         // The engine shows a new frame at every second vertical blank: its handler (v1.00: 0x48F40) counts 0xED18CC down from 2 and lets the next frame go at 0.
         // 30 and 45 fps keep that (blanks at 60 and 90 Hz); otherwise every blank is the last one, and the blanks come as often as the frames should (vblank_main).
-        for (u64 now = vblanks; seen < now; seen++) { if (h_vblank == 0xE78C70 && !counts_two(game_fps())) st32(P(0xED18CC), 1); call1(ctx, h_vblank, 1); }
+        for (u64 now = vblanks; seen < now; seen++) {
+            if (h_vblank == 0xE78C70 && !counts_two(game_fps())) st32(P(0xED18CC), 1);
+            const bool lets_go = h_vblank == 0xE78C70 && ld32(P(0xED18CC)) == 1;
+            if (lets_go) timeline("lets a frame go", ld32(P(0xED18D0)));
+            call1(ctx, h_vblank, 1);
+            if (lets_go) jit_blank();
+        }
     }
 }
 // The engine's vertical blank: 59.94 Hz (the console's) for 30 and 60 frames a second, 89.91 Hz for 45 and 90, 74.93 for 75, 119.88 Hz for 120, the monitor's refresh for DISPLAY (0), half of it for HALF DISPLAY (-2).
@@ -428,6 +512,7 @@ HLE(cellGcmSetQueueHandler) { h_queue = A32(0); }
 HLE(_cellGcmSetFlipCommand) { // (context*, id)
     u32 cx = A32(0), id = A32(1), cur = ld32(P(cx + 8)); if (id > 7) RET(0x802100FF);
     if (cur + 8 > ld32(P(cx + 4))) { u32 cb = ld32(P(cx + 12)); ctx.r[3] = cx; ctx.r[4] = 2; guest_call(ctx, cb); if ((s32)A32(0)) RET(A32(0)); cur = ld32(P(cx + 8)); }
+    timeline("game flip", id); jit_game_flip();
     st32(P(cur), 1 << 18 | M_FLIP); st32(P(cur + 4), id); st32(P(cx + 8), cur + 8); RET(OK);
 }
 // Tiling and depth-culling hints describe how the RSX stores surfaces. The renderer keeps surfaces as images, so they are only recorded.

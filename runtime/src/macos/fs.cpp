@@ -1,6 +1,7 @@
 // Native headless cellFs. Walk relative to pinned directory descriptors. Guest
 // names never become absolute host paths, including the target of a rename.
 #include "services.h"
+#include "fast_boot.h"
 #include <fstream>
 #include <algorithm>
 #include <cerrno>
@@ -37,6 +38,8 @@ struct Handle {
     int fd = -1;
     DIR* dir = nullptr;
     bool writable = false;
+    bool patch_dir = false;
+    const ArchiveOverlay* overlay = nullptr;
     std::mutex lock;
     ~Handle() { if (dir) closedir(dir); else if (fd >= 0) close(fd); }
 };
@@ -125,6 +128,32 @@ u32 transfer(PPUContext& ctx, bool writing) {
     if (A(2) > (1ull << 32) - A32(1)) return EFAULT_;
     std::lock_guard guard(h->lock);
     u64 done = 0;
+    if (!writing && h->overlay) {
+        const off_t cur = lseek(h->fd, 0, SEEK_CUR);
+        if (cur < 0) return error();
+        const ArchiveOverlay& o = *h->overlay;
+        const u64 pos = u64(cur), want = A(2), end = o.total();
+        if (o.touches(pos, want)) {
+            const u64 n = pos < end ? std::min(want, end - pos) : 0;
+            const u64 real = pos < o.size ? std::min(n, o.size - pos) : 0;
+            std::vector<u8> tmp(size_t(n), 0);
+            u64 got = 0;
+            while (got < real) {
+                const size_t chunk = std::min<u64>(real - got, 1 << 24);
+                const ssize_t r = read(h->fd, tmp.data() + got, chunk);
+                if (r < 0 && errno == EINTR) continue;
+                if (r < 0) return error();
+                if (!r) break;
+                got += size_t(r);
+            }
+            const u64 eff = (got == real) ? n : got;
+            o.apply(pos, tmp.data(), eff);
+            std::memcpy(P(A32(1)), tmp.data(), size_t(eff));
+            if (lseek(h->fd, off_t(pos + eff), SEEK_SET) < 0) return error();
+            if (A32(3)) st64(P(A32(3)), eff);
+            return OK;
+        }
+    }
     while (done < A(2)) {
         auto* data = P(A32(1) + done);
         size_t amount = std::min<u64>(A(2) - done, 1 << 24);
@@ -151,6 +180,25 @@ bool fs_updated() { return !update_root.empty(); }
 const char* fs_title_id() { return title_id.c_str(); }
 
 bool fs_cache_dir(const char* name) {
+    if (!user_root.empty()) {
+        const fs::path dir = user_root / "dev_hdd1" / name;
+        const fs::path mark = user_root / "dev_hdd1" / (std::string(name) + ".fastboot");
+        const std::string want = disc_root.empty() ? "original"
+            : fast_boot_version_tag(disc_root / "PS3_GAME" / "USRDIR" / "data_ps3.psarc");
+        std::vector<u8> have;
+        read_file(mark, have);
+        std::error_code ec;
+        if (fs::exists(dir, ec) && std::string(have.begin(), have.end()) != want) {
+            const u64 removed = fs::remove_all(dir, ec);
+            if (!ec) kz_log("cache %s cleared for updated boot menu (%llu entries)", name, (unsigned long long)removed);
+        }
+        const bool fresh = fs::create_directories(dir, ec);
+        if (!ec) {
+            std::ofstream out(mark, std::ios::binary | std::ios::trunc);
+            out.write(want.data(), std::streamsize(want.size()));
+            return fresh;
+        }
+    }
     for (auto& m : mounts) if (m.prefix == "/dev_hdd1") {
         if (!mkdirat(m.root->fd, name, 0700)) return true;
         struct stat s{};
@@ -230,6 +278,7 @@ HLE(cellFsOpen) {
     if (fstat(h->fd, &s)) RET(error());
     if (!S_ISREG(s.st_mode)) RET(S_ISDIR(s.st_mode) ? 0x80010012 : EINVAL_);
     h->writable = p.writable;
+    if (!p.writable && !mode && p.name == "data_ps3.psarc") h->overlay = fast_boot_overlay(p.host);
     publish(h, A32(2)); RET(OK);
 }
 HLE(cellFsClose) { RET(release(A32(0), false)); }
@@ -243,7 +292,9 @@ HLE(cellFsLseek) {
     auto h = lookup(A32(0)); if (!h) RET(bad_fd);
     if (A32(2) > 2) RET(EINVAL_);
     std::lock_guard guard(h->lock);
-    auto pos = lseek(h->fd, s64(A(1)), A32(2));
+    s64 off = s64(A(1));
+    if (h->overlay && A32(2) == SEEK_END) off += s64(h->overlay->tail.size());
+    auto pos = lseek(h->fd, off, A32(2));
     if (pos < 0) RET(error());
     st64(P(A32(3)), pos); RET(OK);
 }
@@ -252,12 +303,16 @@ HLE(cellFsStat) {
     struct stat s{};
     if (fstatat(p.parent, p.name.c_str(), &s, AT_SYMLINK_NOFOLLOW)) RET(error());
     if (S_ISLNK(s.st_mode)) RET(ENOENT_);
+    if (!p.writable && p.name == "data_ps3.psarc") {
+        if (const ArchiveOverlay* o = fast_boot_overlay(p.host)) s.st_size = off_t(o->total());
+    }
     stat_out(A32(1), s, p.writable); RET(OK);
 }
 HLE(cellFsFstat) {
     auto h = lookup(A32(0)); if (!h) RET(bad_fd);
     struct stat s{};
     if (fstat(h->fd, &s)) RET(error());
+    if (h->overlay) s.st_size = off_t(h->overlay->total());
     stat_out(A32(1), s, h->writable); RET(OK);
 }
 // Console mode bits are not host permissions. Match the PC runtime: verify
@@ -297,6 +352,7 @@ HLE(cellFsOpendir) {
     auto h = std::make_shared<Handle>();
     h->fd = openat(p.parent, p.name.c_str(), directory);
     if (h->fd < 0 || !(h->dir = fdopendir(h->fd))) RET(error());
+    h->patch_dir = (p.name == "patch_data_ps3");
     publish(h, A32(1)); RET(OK);
 }
 HLE(cellFsReaddir) {
@@ -305,6 +361,7 @@ HLE(cellFsReaddir) {
     errno = 0;
     while (auto* d = readdir(h->dir)) {
         if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..") || d->d_type == DT_LNK) continue;
+        if (h->patch_dir && fast_boot_hides(d->d_name)) continue;
         auto* out = P(A32(1));
         std::memset(out, 0, 258);
         out[0] = d->d_type == DT_DIR ? 1 : 2;

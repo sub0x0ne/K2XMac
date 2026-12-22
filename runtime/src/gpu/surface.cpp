@@ -4,6 +4,7 @@
 //   native image: what Vulkan renders to, multisampled or depth
 // Conversions run on the GPU; only the step to or from guest memory involves the CPU, and only reading back has to wait.
 #include "memory.h"
+#include "../rsx_backend.h"
 #include "watch.h"
 #include "post.h"
 #include "../runtime.h"
@@ -126,10 +127,11 @@ static bool unchanged(Surface* s) {
     return !memcmp(guest(s->ea), s->edges.data(), head) && !memcmp(guest(e), s->edges.data() + head, tail);
 }
 bool conv_log(); void conv_note(const char* kind, bool swizzled, u32 w, u32 h, u32 bpp, u64 ns); // texture.cpp, KZ_CONV_LOG
-static void load(Surface* s) {
+// around: other surfaces hold part of s and are put over it next (surface_prepare). Memory has old texels there, and fetching the newest from the GPU first would hold up the frame.
+static void load(Surface* s, bool around = false) {
     if (trace) kz_log("trace: load %08X %ux%u x%u pitch %u bpp %u", s->ea, s->w, s->h, s->samples(), s->pitch, s->bpp);
-    u32 tw = s->w * s->ax, th = s->h * s->ay, row = tw * s->bpp; guest_read(s->ea, s->size()); remember(s);
-    ring_room((u64)row * th + 64, 0); RingPtr r = ring_alloc(row * th, 16); const u64 t0 = conv_log() ? gcm_time_ns() : 0; copy_texels(r.p, row, guest(s->ea), s->pitch, tw, th, s->bpp, swap_of(*s), s->swizzled, false); if (t0) conv_note("surface load", s->swizzled, tw, th, s->bpp, gcm_time_ns() - t0);
+    u32 tw = s->w * s->ax, th = s->h * s->ay, row = tw * s->bpp; if (!around) { guest_read(s->ea, s->size()); remember(s); }
+    ring_room((u64)row * th + 64, 0); RingPtr r = ring_alloc(row * th, 16); const u64 t0 = conv_log() ? gcm_time_ns() : 0; auto copy = [&] { copy_texels(r.p, row, guest(s->ea), s->pitch, tw, th, s->bpp, swap_of(*s), s->swizzled, false); }; if (around) watch_peek(s->ea, s->size(), copy); else copy(); if (t0) conv_note("surface load", s->swizzled, tw, th, s->bpp, gcm_time_ns() - t0);
     pass_end(); Image* t = texel_storage(s), * at = t; if (s->scaled()) at = temp_image(t->fmt, tw, th);
     image_use(at, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true); VkImage i = at->i; VkBufferImageCopy c{}; c.bufferOffset = r.off; c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; c.imageExtent = { tw, th, 1 };
     cmd_fn([=](VkCommandBuffer cb) { vkCmdCopyBufferToImage(cb, ring.b, i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c); });
@@ -161,7 +163,9 @@ void surface_prepare(Surface* s, bool overwrite) {
     if (!overwrite) {
         if (refill) std::erase_if(others, [&](auto& x) { return x.o->stamp < s->stamp; });
         bool stale = !refill && (!s->valid || (!s->owned && !unchanged(s)));
-        if (stale && !covered) { load(s); others.clear(); } // brings everything back to the guest first
+        if (stale && !covered) { // the pause menu's blurred backdrop: ten small pictures one over the other, 11 trips to memory and back in each frame
+            static const bool can = [] { const char* e = getenv("KZ_LOAD_AROUND"); return !e || *e != '0'; }(); bool around = can && !others.empty() && !s->zfmt && !s->swizzled && !rsx_capturing(); for (auto& x : others) around &= !x.o->zfmt;
+            load(s, around); if (!around) others.clear(); } // without it everything comes back to the guest first
         std::sort(others.begin(), others.end(), [](auto& a, auto& b) { return a.o->stamp < b.o->stamp; }); bool any = false;
         static const bool straight = [] { const char* e = getenv("KZ_STRAIGHT"); return !e || *e != '0'; }();
         // Two samples on one side, one on the other: the texels go straight from image to image. With old contents of s in place only the shared rectangle is written.

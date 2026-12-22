@@ -213,7 +213,7 @@ static void worker() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); SetThreadDescription(GetCurrentThread(), L"gpu pipelines");
 #elif defined(__APPLE__)
     pthread_setname_np("gpu pipelines");
-    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
 #endif
     for (;;) {
         Job* j; bool now; { std::unique_lock g(job_mutex); job_cv.wait(g, [] { return !urgent.empty() || !background.empty(); }); now = !urgent.empty(); auto& q = urgent.empty() ? background : urgent; j = q.front(); q.pop_front(); }

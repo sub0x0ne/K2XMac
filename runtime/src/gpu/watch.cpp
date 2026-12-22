@@ -19,6 +19,7 @@
 #include "../runtime.h"
 #include <algorithm>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 
 namespace rsx {
@@ -224,6 +225,11 @@ void watch_gpu_owned(u32 ea, u32 size) { chores_before_write(ea, size); u32 a, e
 void watch_guest_owned(u32 ea, u32 size, bool ro) { u32 a, e; span(ea, size, a, e); { Guard g; runs(a, e, [&](u32 p) { return state[p].load(std::memory_order_relaxed) != (ro ? ARMED : FREE); }, [&](u32 p, u32 n) { protect(p, n, ro ? PROT_RO_V : PROT_RW_V); for (u32 k = p; k < p + n; k++) state[k].store(ro ? ARMED : FREE, std::memory_order_release); }); } wake_waiters(); }
 bool watch_is_gpu_owned(u32 ea, u32 size) { u32 a, e; span(ea, size, a, e); for (u32 p = a; p < e; p++) if (state[p].load(std::memory_order_relaxed) == GPU) return true; return false; }
 void watch_write_begin(u32 ea, u32 size) { chores_before_write(ea, size); u32 a, e; span(ea, size, a, e); Guard g; runs(a, e, [](u32 p) { return state[p].load(std::memory_order_relaxed) != FREE; }, [](u32 p, u32 n) { protect(p, n, PROT_RW_V); for (u32 k = p; k < p + n; k++) state[k].store(FREE, std::memory_order_release); }); for (u32 p = a; p < e; p++) bump(p); }
+// Reads what the guest's memory holds although the GPU owns some of the pages: they are open for the length of f only, and still the GPU's. For texels that no surface holds.
+void watch_peek(u32 ea, u32 size, const std::function<void()>& f) {
+    u32 a, e; span(ea, size, a, e); Guard g; auto gpu = [](u32 p) { return state[p].load(std::memory_order_relaxed) == GPU; };
+    runs(a, e, gpu, [](u32 p, u32 n) { protect(p, n, PROT_RO_V); }); f(); runs(a, e, gpu, [](u32 p, u32 n) { protect(p, n, PROT_NONE_V); });
+}
 void watch_discard(u32 ea, u32 size) { u32 a, e; span(ea, size, a, e); Guard g; for (u32 p = a; p < e; p++) { state[p].store(FREE, std::memory_order_release); heat[p] = 0; bump(p); } } // the pages come back unprotected and zeroed
 void watch_service() {
     mark_queue_thread(); watch_reclose(); if (!watch_waiting.load(std::memory_order_acquire)) return;

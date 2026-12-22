@@ -25,7 +25,7 @@ target_compile_definitions(kz_host PUBLIC KZ_RUNTIME PRIVATE KZ_HEADLESS)
 target_include_directories(kz_host PUBLIC runtime/src)
 target_sources(kz_host PRIVATE runtime/src/fiber.cpp runtime/src/macos/switch.S
   runtime/src/macos/runtime.cpp runtime/src/imports.cpp runtime/src/spu.cpp runtime/src/jump.cpp
-  runtime/src/spurs.cpp runtime/src/spurs_sync.cpp runtime/src/macos/fs.cpp runtime/src/system.cpp runtime/src/sysutil.cpp
+  runtime/src/spurs.cpp runtime/src/spurs_sync.cpp runtime/src/macos/fs.cpp runtime/src/macos/fast_boot.cpp runtime/src/system.cpp runtime/src/sysutil.cpp
   runtime/src/macos/headless_input.cpp runtime/src/offline.cpp runtime/src/macos/offline_http.cpp
   runtime/src/gcm.cpp
   runtime/src/save_store.cpp runtime/src/savedata.cpp runtime/src/trophy.cpp runtime/src/macos/storage.cpp
@@ -47,7 +47,7 @@ if(KZ_MOLTENVK)
   add_library(kz_window STATIC runtime/src/macos/window.mm runtime/src/macos/gamepad.mm runtime/src/macos/launcher.mm runtime/src/macos/game_builder.cpp)
   set_target_properties(kz_window PROPERTIES OBJCXX_STANDARD 20)
   target_compile_options(kz_window PRIVATE -fobjc-arc)
-  target_link_libraries(kz_window PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework Metal" "-framework GameController")
+  target_link_libraries(kz_window PRIVATE "-framework Cocoa" "-framework QuartzCore" "-framework Metal" "-framework GameController" "-framework CoreHaptics")
   target_compile_definitions(kz_host PUBLIC KZ_MOLTENVK)
   if(KZ_UPSTREAM_GPU)
     find_program(KZ_GLSLC glslc HINTS /opt/homebrew/bin /usr/local/bin REQUIRED)

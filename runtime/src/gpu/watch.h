@@ -3,6 +3,7 @@
 #pragma once
 #include "shader.h"
 #include <atomic>
+#include <functional>
 
 namespace rsx {
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -26,6 +27,7 @@ void watch_gpu_owned(u32 ea, u32 size);                                // newest
 void watch_guest_owned(u32 ea, u32 size, bool readonly);               // the renderer has put the content back (readonly: the GPU copy is still equal)
 bool watch_is_gpu_owned(u32 ea, u32 size);
 void watch_write_begin(u32 ea, u32 size);                              // the renderer itself is about to write guest memory
+void watch_peek(u32 ea, u32 size, const std::function<void()>& f);     // f may read the range, also what the GPU owns: old bytes there. Nothing changes hands
 void watch_discard(u32 ea, u32 size);                                  // any thread: memory was released or replaced
 void watch_reclose();                                                  // queue thread: protects pages again that it had to open for itself
 void watch_service();                                                  // queue thread: answer waiting guest threads

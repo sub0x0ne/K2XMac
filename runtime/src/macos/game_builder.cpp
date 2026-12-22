@@ -26,7 +26,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr int kBuildStampVersion = 1;
+constexpr int kBuildStampVersion = 2;
+constexpr int kShaderStampVersion = 2;
 
 fs::path self_executable_path() {
     uint32_t size = 0;
@@ -134,11 +135,28 @@ bool programs_are_ready(const MacBuildSpec& spec) {
            fs::file_size(root / "gpu-cache/pipelines.bin", ec) > 0;
 }
 
+std::string expected_shader_stamp(const MacBuildSpec& spec) {
+    std::error_code ec;
+    const auto sz = fs::file_size(fs::path(spec.output_root) / "gpu-cache/pipelines.bin", ec);
+    if (ec || sz == 0) return {};
+    std::ostringstream oss;
+    oss << "v=" << kShaderStampVersion << ";pipelines=" << sz << "\n";
+    return oss.str();
+}
+
 bool driver_cache_is_ready(const MacBuildSpec& spec) {
     if (spec.force_rebuild) return false;
     std::error_code ec;
-    const fs::path cache = fs::path(spec.output_root) / "gpu-cache/driver_cache.bin";
-    return fs::exists(cache, ec) && fs::file_size(cache, ec) > 1024;
+    const fs::path root(spec.output_root);
+    const fs::path cache = root / "gpu-cache/driver_cache.bin";
+    if (!fs::exists(cache, ec) || fs::file_size(cache, ec) <= 1024) return false;
+    const std::string want = expected_shader_stamp(spec);
+    if (want.empty()) return false;
+    std::ifstream f(root / "shader_stamp.txt");
+    if (!f) return false;
+    std::ostringstream got;
+    got << f.rdbuf();
+    return got.str() == want;
 }
 
 struct ChildTracker {
@@ -542,6 +560,10 @@ bool mac_build_run(const MacBuildSpec& spec, MacBuildState& state) {
         if (state.cancel_requested.load()) return fail("");
         if (pre_res.exit_code != 0) {
             return fail("Metal shader precompilation failed:\n" + pre_res.tail);
+        }
+        {
+            std::ofstream sf(out_root / "shader_stamp.txt", std::ios::trunc);
+            sf << expected_shader_stamp(spec);
         }
     }
 

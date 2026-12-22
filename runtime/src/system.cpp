@@ -28,10 +28,10 @@ HLE(cellSysutilGetSystemParamInt) {
     case 0x0131: v = 0; break;    // current user has no PSN account
     case 0x0141: v = 10; break;   // camera power-line frequency
     case 0x0151: v = 0; break;    // camera
-#ifdef KZ_HEADLESS
-    case 0x0156: v = 0; break; // no controller backend
-#else
+#if defined(KZ_UPSTREAM_GPU) || !defined(KZ_HEADLESS)
     case 0x0156: v = port_settings().vibration; break; // pad rumble: as in PC SETTINGS > CONTROLLER
+#else
+    case 0x0156: v = 0; break; // no controller backend
 #endif
     case 0x0157: v = 0; break;    // keyboard type
     case 0x0158: v = 0; break;    // Japanese keyboard entry

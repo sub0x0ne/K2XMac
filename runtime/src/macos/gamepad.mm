@@ -2,9 +2,11 @@
 // receives only the PS3-format snapshot, never a GCController object.
 #import <Cocoa/Cocoa.h>
 #import <GameController/GameController.h>
+#import <CoreHaptics/CoreHaptics.h>
 #import <Carbon/Carbon.h>
 #include "gamepad.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 
@@ -46,6 +48,195 @@ namespace {
 GCController* current;
 id connected,disconnected;
 bool focused=false, motionReady=false;
+
+// Dual-motor CoreHaptics state driven on a dedicated serial queue so PPU
+// cellPadSetActDirect calls never block on CoreHaptics IPC or AppKit.
+struct HapticMotor {
+    CHHapticEngine* engine = nil;
+    id<CHHapticPatternPlayer> player = nil;
+    bool started = false;
+    bool playing = false;
+    float lastIntensity = 0.f;
+    float baseSharpness = 0.5f;
+    float lastSharpnessDelta = 0.f;
+};
+HapticMotor largeMotor, smallMotor;
+bool dualMotor = false;
+std::atomic<uint64_t> hapticsGen{0};
+std::atomic<uint16_t> desiredRumble{0};
+std::atomic<bool> rumbleScheduled{false};
+
+dispatch_queue_t hapticsQueue() {
+    static dispatch_queue_t q = dispatch_queue_create("com.k2xmac.haptics", DISPATCH_QUEUE_SERIAL);
+    return q;
+}
+void shutdownMotor(HapticMotor& m) {
+    if (m.playing && m.player) [m.player stopAtTime:CHHapticTimeImmediate error:nil];
+    m.player = nil;
+    m.playing = false;
+    m.lastIntensity = 0.f;
+    m.lastSharpnessDelta = 0.f;
+    if (m.engine) {
+        [m.engine stopWithCompletionHandler:nil];
+        m.engine = nil;
+    }
+    m.started = false;
+}
+bool ensureMotorPlayer(HapticMotor& m) {
+    if (m.player) return true;
+    if (!m.engine) return false;
+    CHHapticEventParameter* pInt = [[CHHapticEventParameter alloc]
+        initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f];
+    CHHapticEventParameter* pSharp = [[CHHapticEventParameter alloc]
+        initWithParameterID:CHHapticEventParameterIDHapticSharpness value:m.baseSharpness];
+    CHHapticEvent* ev = [[CHHapticEvent alloc]
+        initWithEventType:CHHapticEventTypeHapticContinuous
+        parameters:@[pInt, pSharp]
+        relativeTime:0.0
+        duration:GCHapticDurationInfinite];
+    NSError* err = nil;
+    CHHapticPattern* pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+    if (!pat) return false;
+    m.player = [m.engine createPlayerWithPattern:pat error:&err];
+    return m.player != nil;
+}
+bool configureMotor(HapticMotor& m, GCDeviceHaptics* haptics, GCHapticsLocality locality, float sharpness, uint64_t gen) {
+    shutdownMotor(m);
+    CHHapticEngine* eng = [haptics createEngineWithLocality:locality];
+    if (!eng) return false;
+    eng.playsHapticsOnly = YES;
+    eng.autoShutdownEnabled = NO;
+    HapticMotor* ptr = &m;
+    eng.stoppedHandler = ^(CHHapticEngineStoppedReason) {
+        dispatch_async(hapticsQueue(), ^{
+            if (hapticsGen.load(std::memory_order_acquire) != gen) return;
+            ptr->started = false;
+            ptr->playing = false;
+            ptr->lastIntensity = 0.f;
+        });
+    };
+    eng.resetHandler = ^{
+        dispatch_async(hapticsQueue(), ^{
+            if (hapticsGen.load(std::memory_order_acquire) != gen) return;
+            ptr->started = false;
+            ptr->playing = false;
+            ptr->player = nil;
+            ptr->lastIntensity = 0.f;
+        });
+    };
+    m.engine = eng;
+    m.baseSharpness = sharpness;
+    NSError* err = nil;
+    if ([eng startAndReturnError:&err]) {
+        m.started = true;
+        ensureMotorPlayer(m);
+    }
+    return true;
+}
+void driveMotor(HapticMotor& m, float intensity, bool sendSharpness, float sharpnessDelta) {
+    if (!m.engine) return;
+    intensity = std::clamp(intensity, 0.f, 1.f);
+    if (intensity <= 0.001f) {
+        if (m.playing && m.player) [m.player stopAtTime:CHHapticTimeImmediate error:nil];
+        m.playing = false;
+        m.lastIntensity = 0.f;
+        return;
+    }
+    NSError* err = nil;
+    if (!m.started) {
+        if (![m.engine startAndReturnError:&err]) return;
+        m.started = true;
+    }
+    if (!ensureMotorPlayer(m)) return;
+    CHHapticDynamicParameter* pInt = [[CHHapticDynamicParameter alloc]
+        initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+        value:intensity relativeTime:0.0];
+    NSArray<CHHapticDynamicParameter*>* params = sendSharpness
+        ? @[pInt, [[CHHapticDynamicParameter alloc]
+            initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl
+            value:std::clamp(sharpnessDelta, -1.f, 1.f) relativeTime:0.0]]
+        : @[pInt];
+    if (!m.playing) {
+        [m.player sendParameters:params atTime:CHHapticTimeImmediate error:nil];
+        if (![m.player startAtTime:CHHapticTimeImmediate error:&err]) {
+            m.started = false;
+            m.player = nil;
+            if (![m.engine startAndReturnError:&err]) return;
+            m.started = true;
+            if (!ensureMotorPlayer(m)) return;
+            [m.player sendParameters:params atTime:CHHapticTimeImmediate error:nil];
+            if (![m.player startAtTime:CHHapticTimeImmediate error:&err]) return;
+        }
+        [m.player sendParameters:params atTime:CHHapticTimeImmediate error:nil];
+        m.playing = true;
+        m.lastIntensity = intensity;
+        m.lastSharpnessDelta = sharpnessDelta;
+    } else if (std::abs(intensity - m.lastIntensity) > 0.004f ||
+               (sendSharpness && std::abs(sharpnessDelta - m.lastSharpnessDelta) > 0.05f)) {
+        if (![m.player sendParameters:params atTime:CHHapticTimeImmediate error:&err]) {
+            m.playing = false;
+        } else {
+            m.lastIntensity = intensity;
+            m.lastSharpnessDelta = sharpnessDelta;
+        }
+    }
+}
+void applyRumbleNow() {
+    rumbleScheduled.store(false, std::memory_order_release);
+    const uint16_t packed = desiredRumble.load(std::memory_order_acquire);
+    const uint8_t small = uint8_t(packed & 0xff);
+    const uint8_t large = uint8_t(packed >> 8);
+    if (dualMotor) {
+        driveMotor(largeMotor, large / 255.f, false, 0.f);
+        driveMotor(smallMotor, small ? 1.f : 0.f, false, 0.f);
+    } else {
+        const float li = large / 255.f;
+        const float si = small ? 0.75f : 0.f;
+        const float combined = std::max(li, si);
+        const float delta = (small && li < 0.5f) ? 0.40f : -0.25f;
+        driveMotor(largeMotor, combined, true, delta);
+    }
+}
+void mac_input_rumble(uint8_t small_motor, uint8_t large_motor) {
+    const uint16_t packed = uint16_t(small_motor ? 1 : 0) | (uint16_t(large_motor) << 8);
+    desiredRumble.store(packed, std::memory_order_release);
+    if (!rumbleScheduled.exchange(true, std::memory_order_acq_rel)) {
+        dispatch_async(hapticsQueue(), ^{ applyRumbleNow(); });
+    }
+}
+void setupHaptics(GCDeviceHaptics* haptics) {
+    const uint64_t gen = hapticsGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    desiredRumble.store(0, std::memory_order_release);
+    dispatch_async(hapticsQueue(), ^{
+        if (hapticsGen.load(std::memory_order_acquire) != gen) return;
+        shutdownMotor(largeMotor);
+        shutdownMotor(smallMotor);
+        dualMotor = false;
+        if (!haptics) return;
+        NSSet<GCHapticsLocality>* locs = haptics.supportedLocalities;
+        if ([locs containsObject:GCHapticsLocalityLeftHandle] &&
+            [locs containsObject:GCHapticsLocalityRightHandle]) {
+            const bool okL = configureMotor(largeMotor, haptics, GCHapticsLocalityLeftHandle, 0.15f, gen);
+            const bool okR = configureMotor(smallMotor, haptics, GCHapticsLocalityRightHandle, 0.85f, gen);
+            if (okL && okR) {
+                dualMotor = true;
+                return;
+            }
+            shutdownMotor(largeMotor);
+            shutdownMotor(smallMotor);
+        }
+        configureMotor(largeMotor, haptics, GCHapticsLocalityDefault, 0.45f, gen);
+    });
+}
+void teardownHaptics() {
+    hapticsGen.fetch_add(1, std::memory_order_acq_rel);
+    desiredRumble.store(0, std::memory_order_release);
+    dispatch_sync(hapticsQueue(), ^{
+        shutdownMotor(largeMotor);
+        shutdownMotor(smallMotor);
+        dualMotor = false;
+    });
+}
 void sample() {
     if (!focused || !current) return;
     auto s=mac_gamepad_state(current.extendedGamepad);
@@ -76,6 +267,7 @@ void detach() {
     current.extendedGamepad.valueChangedHandler=nil;
     current.motion.valueChangedHandler=nil;
     motionEnabled(false);
+    teardownHaptics();
     current=nil;
     macpad::disconnect();
 }
@@ -92,16 +284,21 @@ void attach(GCController* device) {
         motionReady=true;
         sample();
     };
+    setupHaptics(device.haptics);
     motionEnabled(focused);
     sample();
+    const char* caps = (device.motion && device.haptics) ? " (motion + haptics available)"
+                     : device.motion ? " (motion sensors available)"
+                     : device.haptics ? " (haptics available)"
+                     : "";
     std::fprintf(stderr,"controller: %s (%s) on port 0%s\n",device.vendorName.UTF8String ?: "gamepad",
-                 device.productCategory.UTF8String ?: "extended",
-                 device.motion ? " (motion sensors available)" : "");
+                 device.productCategory.UTF8String ?: "extended", caps);
 }
 }
 
 void mac_input_start() {
     macpad::window(true);
+    macpad::rumble_sink(mac_input_rumble);
     NSNotificationCenter* center=NSNotificationCenter.defaultCenter;
     connected=[center addObserverForName:GCControllerDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
         usingBlock:^(NSNotification* note) { attach(note.object); }];
@@ -125,6 +322,7 @@ void mac_input_stop() {
     if (connected) [center removeObserver:connected];
     if (disconnected) [center removeObserver:disconnected];
     connected=disconnected=nil;
+    macpad::rumble_sink(nullptr);
     detach(); focused=false; macpad::window(false);
 }
 

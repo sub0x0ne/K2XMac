@@ -1,4 +1,5 @@
 // Faults of the game itself that the console never showed, mended here.
+#include "gcm.h"
 #include "runtime.h"
 #include <atomic>
 #include <cstdlib>
@@ -91,4 +92,13 @@ PPU_FUNC(sub_009BC6C0) { // (): hands the prepared mix to the SPUs
         kz_log("surround: the mix had channel mask %02X, set to %02X for %u channels", has, ld32(g_mem + 0x01092D80 + 0x20), set);
     }
     orig_009BC6C0(ctx, base);
+}
+
+// ---- Reflex-style just-in-time frame start (v1.29; K2XPC 1.0.4)
+// Called on the main thread right before the first-person camera updates its view from input.
+// Waits until just before the releasing vertical blank so controller input is sampled as late as possible.
+DECL_ORIG(orig_006977E0); PPU_FUNC(sub_006977E0);
+PPU_FUNC(sub_006977E0) {
+    input_soon();
+    orig_006977E0(ctx, base);
 }
