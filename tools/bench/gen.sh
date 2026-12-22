@@ -1,1 +1,0 @@
-cd "$(dirname "$0")/../.."; ./build/tools/ppurecomp.exe "../BCES00081/USRDIR/EBOOT.elf" generated/ppu tools/ppurecomp/hooks.txt | grep -i hook; . ./env.sh; ninja -C build/svc -j 14 kz2 k2xpc_game 2>&1 | grep -E "error|FAILED" | head

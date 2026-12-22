@@ -1,2 +1,0 @@
-# ov.sh NAME [ENV..]: bench.sh at 1440p without a limit, with a throwaway copy of the shader cache
-cd "$(dirname "$0")/../.."; mkdir -p build/cache_t; cp build/cache_good/*.bin build/cache_t/; N=$1; shift; H=${H:-1440} KZ_GPU_CACHE=build/cache_t timeout 185 sh build/runs/bench.sh $N KZ_FPS=240 "$@" 2>&1 | tail -1; grep -E "FATAL|aside|known ones|left out" build/runs/$N/log.txt | grep -v "^\[0\] timeline" | cut -c1-230 | head -${LINES_:-24}

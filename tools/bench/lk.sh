@@ -1,3 +1,0 @@
-# lk.sh NAME SAVE SECONDS: live game steered by keyboard and mouse words in kbm.txt (and pad.txt)
-export KZ_GPU_CACHE=${KZ_GPU_CACHE:-build/cache_svc}; cd "$(dirname "$0")/../.."; R=build/runs/$1; rm -rf $R; mkdir -p $R/shots $R/userdata; cp -r $2/userdata/dev_hdd0 $R/userdata/; [ -f $2/port_settings.txt ] && cp $2/port_settings.txt $R/userdata/; : > $R/pad.txt; : > $R/kbm.txt
-KZ_TEST_UNLOCK=1 KZ_NO_WINDOW=1 KZ_MUTE=1 KZ_SHOT=${SHOT:-10} KZ_SHOT_DIR=$R/shots KZ_PAD_LIVE=$R/pad.txt KZ_KBM_LIVE=$R/kbm.txt KZ_KBM_LOG=1 timeout ${3:-600} ${EXE:-build/svc/kz2.exe} "../BCES00081/USRDIR/EBOOT.elf" $R/userdata > $R/log.txt 2>&1
