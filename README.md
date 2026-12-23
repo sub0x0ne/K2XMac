@@ -6,7 +6,7 @@ Rather than emulating a PlayStation 3, K2XMac statically recompiles the game's o
 
 > **Legal Notice:** K2XMac contains no copyrighted game code, data, shaders, textures, video, or audio. You must provide your own legal copy of Killzone 2 (disc files and decrypted update files). K2XMac does not decrypt anything.
 
-**[Download K2XMac 1.2 (`K2XMac.app`)](../../releases/latest)** · **[Developer & Port Notes](docs/MACOS.md)** · **[Upstream K2XPC](https://github.com/dodoflump/K2XPC)**
+**[Download K2XMac 1.2.1 (`K2XMac.app`)](../../releases/latest)** · **[Developer & Port Notes](docs/MACOS.md)** · **[Upstream K2XPC](https://github.com/dodoflump/K2XPC)**
 
 ---
 
@@ -83,7 +83,7 @@ Measured in retail gameplay on an **Apple M5 Pro** (1080p with full GPU post-pro
 
 ## Quick Start
 
-1. Download **`K2XMac-1.2-arm64.zip`** from [Releases](../../releases/latest), unzip it, and move `K2XMac.app` to `/Applications` (or any folder).
+1. Download **`K2XMac-1.2.1-arm64.zip`** from [Releases](../../releases/latest), unzip it, and move `K2XMac.app` to `/Applications` (or any folder).
 2. Because the app is not notarized with an Apple Developer ID, macOS Gatekeeper may block it on first open. Allow it once via **System Settings → Privacy & Security → Security → Open Anyway**:
 
    <p>

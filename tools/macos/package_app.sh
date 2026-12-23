@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${1:-$ROOT/build/gpu-arm64}"
 OUT_DIR="${2:-$ROOT/build/dist}"
-VERSION="${3:-1.2}"
+VERSION="${3:-1.2.1}"
 
 EXE="$BUILD_DIR/kz_headless"
 PPURECOMP="$BUILD_DIR/ppurecomp"

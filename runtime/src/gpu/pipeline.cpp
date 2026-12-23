@@ -179,13 +179,16 @@ static VkPipeline build(const PipeKey& k) {
     s.ia.topology = vk.eds ? cls[k.topology_class] : (VkPrimitiveTopology)fx.topology;
     s.rs.depthClampEnable = k.depth_clamp; s.rs.polygonMode = (VkPolygonMode)k.polygon; s.rs.cullMode = fx.cull; s.rs.frontFace = (VkFrontFace)fx.front; s.rs.depthBiasEnable = VK_TRUE;
     VkSampleMask mask = k.sample_mask; s.ms.pSampleMask = &mask; s.ms.alphaToCoverageEnable = k.alpha_to_coverage; s.ms.alphaToOneEnable = k.alpha_to_one;
-    s.ds.depthTestEnable = fx.depth_test; s.ds.depthWriteEnable = fx.depth_write; s.ds.depthCompareOp = (VkCompareOp)fx.depth_func; s.ds.depthBoundsTestEnable = fx.bounds_test; s.ds.stencilTestEnable = fx.stencil_test;
+    s.ds.depthTestEnable = fx.depth_test; s.ds.depthWriteEnable = fx.depth_write; s.ds.depthCompareOp = (VkCompareOp)fx.depth_func; s.ds.depthBoundsTestEnable = vk.feat.depthBounds ? fx.bounds_test : VK_FALSE; s.ds.stencilTestEnable = fx.stencil_test;
     for (int i = 0; i < 2; i++) { auto& o = i ? s.ds.back : s.ds.front; o.failOp = (VkStencilOp)fx.st_fail[i]; o.depthFailOp = (VkStencilOp)fx.st_zfail[i]; o.passOp = (VkStencilOp)fx.st_pass[i]; o.compareOp = (VkCompareOp)fx.st_func[i]; }
     TargetKey t; t.depth = k.depth; t.samples = k.samples & SAMPLES_COUNT; if (t.samples > 2 && k.samples & SAMPLES_MORE) { s.ms.sampleShadingEnable = VK_TRUE; s.ms.minSampleShading = .5f; } /* one run for two samples: Fp::pair */ for (int i = 0; i < 4; i++) if ((t.color[i] = k.color[i])) s.at[i] = blend_of(k.blend[i]);
     s.cb.logicOpEnable = k.logic != 0; s.cb.logicOp = (VkLogicOp)(k.logic ? k.logic - 1 : 0);
     std::vector<VkDynamicState> dy = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_LINE_WIDTH };
     if (vk.feat.depthBounds) dy.push_back(VK_DYNAMIC_STATE_DEPTH_BOUNDS);
-    if (vk.eds) dy.insert(dy.end(), { VK_DYNAMIC_STATE_CULL_MODE_EXT, VK_DYNAMIC_STATE_FRONT_FACE_EXT, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT, VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE_EXT, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT, VK_DYNAMIC_STATE_STENCIL_OP_EXT });
+    if (vk.eds) {
+        dy.insert(dy.end(), { VK_DYNAMIC_STATE_CULL_MODE_EXT, VK_DYNAMIC_STATE_FRONT_FACE_EXT, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY_EXT, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE_EXT, VK_DYNAMIC_STATE_STENCIL_OP_EXT });
+        if (vk.feat.depthBounds) dy.push_back(VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE_EXT);
+    }
     VkPipeline r = s.create(m[0], m[1], t, dy, cache); for (auto x : m) vkDestroyShaderModule(vk.dev, x, nullptr);
     return r;
 }

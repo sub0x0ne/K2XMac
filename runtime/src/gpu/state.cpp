@@ -422,6 +422,11 @@ static void draw_now() {
     // targets
     PipeKey k; memset(&k, 0, sizeof k); k.vprog = vprog->id; k.fprog = fprog->id; u32 slots = 0; static const bool every = [] { const char* e = getenv("KZ_FP_EVERY_OUTPUT"); return !e || *e != '0'; }(); for (int i = 0; i < target_count(); i++) if (write_mask(i) && (every || fi.out_mask >> i & 1)) slots |= 1u << i; // RSX writes an enabled target's output register even when the program leaves it alone (docs/RENDERER.md)
     bool z_test = R(DEPTH_TEST) & 1, z_write = z_test && R(DEPTH_WRITE) & 1, st_test = R(STENCIL_TEST) & 1, bounds = R(BOUNDS_TEST) & 1; u32 zfmt = R(RT_FORMAT) >> 5 & 7; if (zfmt == 1) st_test = false;
+    if (bounds && !vk.feat.depthBounds) {
+        static bool warned = false;
+        if (!warned) { warned = true; kz_log("gpu: depth bounds test is not supported by %s; skipping bounds culling", vk.props.deviceName); }
+        bounds = false;
+    }
     Targets t = targets(slots, z_test || st_test || bounds); t.writes_depth = z_write; DrawCmd dc{}; region(t, true, dc.s.scissor); if (!dc.s.scissor.extent.width) return;
     for (Surface* s : t.color) if (s) surface_prepare(s, false); if (t.depth) surface_prepare(t.depth, false);
 
@@ -518,7 +523,7 @@ static void draw_now() {
     u32 zc = R(Z_CONTROL); k.depth_clamp = vk.feat.depthClamp && (zc >> 4 & 1 || !(zc & 1)); u32 pm = R(POLY_MODE_FRONT); if (k.topology_class == 2 && pm != 0x1B02) { if (pm != R(POLY_MODE_BACK) || !vk.feat.fillModeNonSolid) kz_fatal(nullptr, "gpu: polygon mode %X and %X", pm, R(POLY_MODE_BACK)); k.polygon = pm == 0x1B01 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_POINT; }
     u32 aa = R(AA_CONTROL); if (t.samples > 1) { k.sample_mask = (u16)(aa >> 16 & ((1 << t.samples) - 1)); if (t.samples == 2) k.sample_mask = raised_mask(k.sample_mask, ms_n); k.alpha_to_coverage = aa >> 4 & 1; if (aa >> 8 & 1) kz_fatal(nullptr, "gpu: alpha to one (%08X)", aa); } else k.sample_mask = 1;
     auto compare = [&](u32 v, const char* what) { if (v - 0x200 > 7) kz_fatal(nullptr, "gpu: %s function %X", what, v); return (u8)(v - 0x200); };
-    s.depth_test = z_test; s.depth_write = z_write; s.depth_func = compare(R(DEPTH_FUNC), "depth"); s.bounds_test = bounds; s.bounds_min = F(BOUNDS_MIN); s.bounds_max = F(BOUNDS_MAX); if (bounds && !vk.feat.depthBounds) kz_fatal(nullptr, "gpu: the depth bounds test is not supported by this graphics card"); if (!bounds) { s.bounds_min = 0; s.bounds_max = 1; }
+    s.depth_test = z_test; s.depth_write = z_write; s.depth_func = compare(R(DEPTH_FUNC), "depth"); s.bounds_test = bounds; s.bounds_min = F(BOUNDS_MIN); s.bounds_max = F(BOUNDS_MAX); if (!bounds) { s.bounds_min = 0; s.bounds_max = 1; }
     s.stencil_test = st_test; auto sop = [&](u32 v) -> u8 { switch (v) { case 0x1E00: return VK_STENCIL_OP_KEEP; case 0: return VK_STENCIL_OP_ZERO; case 0x1E01: return VK_STENCIL_OP_REPLACE; case 0x1E02: return VK_STENCIL_OP_INCREMENT_AND_CLAMP; case 0x1E03: return VK_STENCIL_OP_DECREMENT_AND_CLAMP; case 0x150A: return VK_STENCIL_OP_INVERT; case 0x8507: return VK_STENCIL_OP_INCREMENT_AND_WRAP; case 0x8508: return VK_STENCIL_OP_DECREMENT_AND_WRAP; default: kz_fatal(nullptr, "gpu: stencil operation %X", v); } };
     for (u32 b = 0; b < 2; b++) { u32 o = b && R(STENCIL_BACK) & 1 ? 0x20 : 0; s.st_write_mask[b] = R(STENCIL_MASK + o) & 255; s.st_ref[b] = R(STENCIL_REF + o) & 255; s.st_cmp_mask[b] = R(STENCIL_FUNC_MASK + o) & 255; s.st_func[b] = compare(R(STENCIL_FUNC + o), "stencil"); s.st_fail[b] = sop(R(STENCIL_FAIL + o)); s.st_zfail[b] = sop(R(STENCIL_ZFAIL + o)); s.st_pass[b] = sop(R(STENCIL_ZPASS + o)); }
     if (!R(CULL_ENABLE)) s.cull = VK_CULL_MODE_NONE; else switch (R(CULL_FACE)) { case 0x404: s.cull = VK_CULL_MODE_FRONT_BIT; break; case 0x405: s.cull = VK_CULL_MODE_BACK_BIT; break; case 0x408: s.cull = VK_CULL_MODE_FRONT_AND_BACK; break; default: kz_fatal(nullptr, "gpu: cull face %X", R(CULL_FACE)); }

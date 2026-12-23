@@ -412,7 +412,7 @@ static void record_draws(VkCommandBuffer cb, Batch& b) {
             if (fresh || n.depth_test != s.depth_test) vk.SetDepthTestEnable(cb, n.depth_test);
             if (fresh || n.depth_write != s.depth_write) vk.SetDepthWriteEnable(cb, n.depth_write);
             if (fresh || n.depth_func != s.depth_func) vk.SetDepthCompareOp(cb, (VkCompareOp)n.depth_func);
-            if (fresh || n.bounds_test != s.bounds_test) vk.SetDepthBoundsTestEnable(cb, n.bounds_test);
+            if (vk.feat.depthBounds && (fresh || n.bounds_test != s.bounds_test)) vk.SetDepthBoundsTestEnable(cb, n.bounds_test);
             if (fresh || n.stencil_test != s.stencil_test) vk.SetStencilTestEnable(cb, n.stencil_test);
         }
         s = n; if (fresh) ix_kind = 0; fresh = false;
@@ -533,7 +533,8 @@ void vk_init(const InitOptions& o) {
     vkGetPhysicalDeviceMemoryProperties(vk.phys, &vk.mem); VkPhysicalDeviceFeatures have; vkGetPhysicalDeviceFeatures(vk.phys, &have); auto& f = vk.feat; f = {};
     if (!have.textureCompressionBC || !have.independentBlend) kz_fatal(nullptr, "%s lacks BC textures or independent blending", vk.props.deviceName);
     if (vk.props.limits.maxStorageBufferRange < MIRROR_SIZE + VRING_SIZE) kz_fatal(nullptr, "%s: storage buffers are limited to %u bytes", vk.props.deviceName, vk.props.limits.maxStorageBufferRange);
-    f.textureCompressionBC = f.independentBlend = VK_TRUE; f.depthClamp = have.depthClamp; f.samplerAnisotropy = have.samplerAnisotropy; f.occlusionQueryPrecise = have.occlusionQueryPrecise; f.fillModeNonSolid = have.fillModeNonSolid; f.depthBounds = have.depthBounds; f.sampleRateShading = have.sampleRateShading; f.logicOp = have.logicOp; f.wideLines = have.wideLines; f.largePoints = have.largePoints; f.vertexPipelineStoresAndAtomics = have.vertexPipelineStoresAndAtomics; f.depthBiasClamp = VK_FALSE;
+    const char* ndb = getenv("KZ_NO_DEPTH_BOUNDS");
+    f.textureCompressionBC = f.independentBlend = VK_TRUE; f.depthClamp = have.depthClamp; f.samplerAnisotropy = have.samplerAnisotropy; f.occlusionQueryPrecise = have.occlusionQueryPrecise; f.fillModeNonSolid = have.fillModeNonSolid; f.depthBounds = (ndb && *ndb == '1') ? VK_FALSE : have.depthBounds; f.sampleRateShading = have.sampleRateShading; f.logicOp = have.logicOp; f.wideLines = have.wideLines; f.largePoints = have.largePoints; f.vertexPipelineStoresAndAtomics = have.vertexPipelineStoresAndAtomics; f.depthBiasClamp = VK_FALSE;
     std::vector<VkExtensionProperties> ep; vkEnumerateDeviceExtensionProperties(vk.phys, nullptr, &n, nullptr); ep.resize(n); vkEnumerateDeviceExtensionProperties(vk.phys, nullptr, &n, ep.data());
     auto has = [&](const char* s) { for (auto& e : ep) if (!strcmp(e.extensionName, s)) return true; return false; }; ext.clear(); if (want_surface) ext.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     if (has("VK_KHR_portability_subset")) { ext.push_back("VK_KHR_portability_subset"); vk.triangle_fans = false; }
@@ -561,7 +562,7 @@ void vk_init(const InitOptions& o) {
     // The number is packed in the maker's own way; the driver's text, where there is one, says what its installer calls it ("26.1.1 (AMD proprietary)")
     char number[48]; const u32 dv = vk.props.driverVersion; if (vk.props.vendorID == 0x10DE) snprintf(number, sizeof number, "%u.%u", dv >> 22, dv >> 14 & 255); else snprintf(number, sizeof number, "%u.%u.%u", dv >> 22, dv >> 12 & 1023, dv & 4095);
     VkPhysicalDeviceDriverProperties dp2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES }; if (vk.props.apiVersion >= VK_API_VERSION_1_2) { VkPhysicalDeviceProperties2 p2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 }; p2.pNext = &dp2; vkGetPhysicalDeviceProperties2(vk.phys, &p2); }
-    kz_log("vulkan: %s, driver %s%s%s%s, API %u.%u, %s%s, %s%s%s", vk.props.deviceName, number, *dp2.driverInfo ? " (" : "", dp2.driverInfo, *dp2.driverInfo ? ")" : "", VK_API_VERSION_MAJOR(vk.props.apiVersion), VK_API_VERSION_MINOR(vk.props.apiVersion), vk.eds ? "dynamic state" : "no dynamic state", vk.conditional ? ", conditional rendering" : "", d24 ? "D24S8" : "D32S8", vk.view_lists ? ", view formats named" : "", vk.depth_general ? ", depth kept readable" : "");
+    kz_log("vulkan: %s, driver %s%s%s%s, API %u.%u, %s%s, %s%s%s%s", vk.props.deviceName, number, *dp2.driverInfo ? " (" : "", dp2.driverInfo, *dp2.driverInfo ? ")" : "", VK_API_VERSION_MAJOR(vk.props.apiVersion), VK_API_VERSION_MINOR(vk.props.apiVersion), vk.eds ? "dynamic state" : "no dynamic state", vk.conditional ? ", conditional rendering" : "", d24 ? "D24S8" : "D32S8", vk.view_lists ? ", view formats named" : "", vk.depth_general ? ", depth kept readable" : "", vk.feat.depthBounds ? "" : ", no depth bounds");
 
     for (auto& b : batches) {
         VkCommandPoolCreateInfo pi{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO }; pi.queueFamilyIndex = vk.family; pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT; VKC(vkCreateCommandPool(vk.dev, &pi, nullptr, &b.pool));
