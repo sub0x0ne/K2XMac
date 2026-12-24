@@ -7,6 +7,7 @@
 #include "../gcm.h"
 #include "watch.h"
 #include "state.h"
+#include "post_hd.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -110,6 +111,38 @@ void post_switch(PostPlan& p, u32 off) {
 void post_submit(const PostPlan& p) { for (auto& n : p.nodes) surface_mark(n.dst, 4096); std::lock_guard g(lock); pending = p; if (!post_check) post_switch(pending, post_off); have_pending = true; post_on_gpu = true; }
 void post_forget() { std::lock_guard g(lock); have_pending = have_done = false; if (post_on_gpu.exchange(false)) surface_epoch++; }
 
+// Tests: a picture of the engine's size, scale times as large
+bool post_test_smooth = false;
+static void enlarge(u32 ea, u32 pitch, u32 h, u32 scale, u32* o) {
+    const u32 row = pitch / 4; const bool soft = post_test_smooth && row == 640; auto g = [&](int x, int y) { return ld32(guest(ea) + std::clamp(y, 0, (int)h - 1) * pitch + std::clamp(x, 0, (int)row - 1) * 4); };
+    for (u32 y = 0; y < h * scale; y++) for (u32 x = 0; x < row * scale; x++) { u32& v = o[y * row * scale + x]; if (!soft) { v = g(x / scale, y / scale); continue; }
+        const float a = (x + .5f) / scale - .5f, b = (y + .5f) / scale - .5f; const int i = (int)std::floor(a), j = (int)std::floor(b); const u32 c[4] = { g(i, j), g(i + 1, j), g(i, j + 1), g(i + 1, j + 1) }; v = 0;
+        for (u32 k = 0; k < 32; k += 8) { auto t = [&](u32 q) { return (float)(c[q] >> k & 255); }; v |= (u32)((t(0) * (1 - a + i) + t(1) * (a - i)) * (1 - b + j) + (t(2) * (1 - a + i) + t(3) * (a - i)) * (b - j) + .5f) << k; } }
+}
+bool post_hd_test(const PostPlan& p, u32 scale, float shape, std::vector<u8>& picture, std::vector<u8>& grain, u32& result, std::string& why, bool real) { // real: the depth as a float
+    HdPlan hd; if (!hd_read(p, hd, why)) return false; result = hd.result; Image* in[3]{}; const u32 ea[3] = { hd.picture, hd.depth, hd.speed }; pass_end();
+    for (u32 k = 0; k < 3; k++) if (ea[k]) { const u32 w = k ? 320 : 640, h = k ? 180 : 360, size = w * h * scale * scale * 4; guest_read(ea[k], w * h * 4); in[k] = image_create({ real && k == 1 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_B8G8R8A8_UNORM, w * scale, h * scale, 1, 1, 1, 1, false, false, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT }); ring_room(size + 64, 0); RingPtr r = ring_alloc(size, 16); enlarge(ea[k], w * 4, h, scale, (u32*)r.p);
+        image_use(in[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true); VkBufferImageCopy c{}; c.bufferOffset = r.off; c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; c.imageExtent = { w * scale, h * scale, 1 }; VkImage i = in[k]->i; cmd_fn([=](VkCommandBuffer cb) { vkCmdCopyBufferToImage(cb, ring.b, i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c); }); }
+    hd_run(hd, in[0], in[1], in[2], scale, shape); picture = image_read(hd_result(), 4); grain = image_read(hd_grain(), 4); for (auto* v : { &picture, &grain }) for (size_t k = 0; k < v->size(); k += 4) std::swap((*v)[k], (*v)[k + 2]); for (Image* i : in) if (i) image_release(i); return true;
+}
+// Above the console's size the effects run on images, if the graph is the one post_hd.cpp knows and its pictures are there. KZ_POST_HD=0: as before.
+static HdPlan hd; static bool hd_on;
+static Image* hd_drawn(u32 ea, u32 w, u32 h, bool depth = false) { // the shaders read colours in the order of the console's bytes, and depth in those bytes or as the float they are: which of the two the engine draws depends on the mission
+    Image* i = ea ? surface_own_image(ea, w, h, post_scale) : nullptr; if (!i || i->fmt == VK_FORMAT_B8G8R8A8_UNORM || (depth && i->fmt == VK_FORMAT_R32_SFLOAT)) return i;
+    static u32 n; if (++n <= 5) kz_log("post effects: not on images: %08X is drawn in format %d", ea, (int)i->fmt); return nullptr;
+}
+static bool run_on_images(const PostPlan& p) {
+    static const char* const way = getenv("KZ_POST_HD"); const bool off = way && *way == '0'; hd_on = false; if (off || post_scale < 2 || post_check || rsx_capturing()) return false; std::string why;
+    if (!hd_read(p, hd, why)) { static u32 n; if (++n <= 5) kz_log("post effects: not on images: %s", why.c_str()); return false; }
+    Image* a = hd_drawn(hd.picture, 640, 360), * b = hd_drawn(hd.depth, 320, 180, true), * c = hd_drawn(hd.speed, 320, 180); if (!a || !b || (hd.speed && !c)) return false;
+    hd_run(hd, a, b, c, post_scale, res_shape()); surface_epoch++; hd_on = true;
+    if (static u32 frame; way && !strcmp(way, "check") && ++frame % 60 == 0) {
+        const HdPlan was = hd; const u32 size = 640 * 360 * 4; const auto x = image_read(hd_result(), 4); post_run(p, false); if (run_scale != post_scale) return hd_on; const auto y = post_read_scaled(was.result, size, post_scale); u64 sum[2] = {}, far = 0; const size_t n = x.size() / 4;
+        for (size_t k = 0; k < n; k++) for (u32 q = 0; q < 4; q++) { const s32 u = x[k * 4 + (q == 3 ? 3 : q)], v = y[k * 4 + (q == 3 ? 0 : q + 1)], e = std::abs(u - v); sum[q == 3] += e; far += e > 16; }
+        kz_log("post check: on images, mean %.3f, alpha %.3f, %.4f%% more than 16 apart (motion blur %d, depth of field %d, bloom %d, reflections %d; depth in format %d)", sum[0] / 3. / n, (double)sum[1] / n, 100. * far / n / 4, was.motion, was.dof, was.bloom, was.lens, (int)b->fmt); }
+    return true;
+}
+
 void post_run(const PostPlan& p, bool from_guest, float test_shape, u32 test_scale) {
     if (!mirror.b) create(); pass_end();
     u32 lo = ~0u, hi = 0; for (auto& n : p.nodes) { auto use = [&](u32 a, u32 s) { if (a) { lo = std::min(lo, a); hi = std::max(hi, a + s); } }; use(n.dst, n.ds * n.h); use(n.src, n.ss * n.sh); use(n.src2, n.ss2 * n.sh2); use(n.fuzz, n.ss * n.h); }
@@ -125,7 +158,7 @@ void post_run(const PostPlan& p, bool from_guest, float test_shape, u32 test_sca
         if (!ea) return; const u32 size = pitch * h; for (auto& r : made) if (r.hits(ea, size)) return; for (auto& r : got) if (r.a <= ea && ea + size <= r.e) return; got.push_back({ ea, ea + size });
         if (!from_guest && surface_to_buffer(ea, pitch, h, mirror.b, (VkDeviceSize)(ea - base) * k2, scale)) return; if (scale > 1 && !from_guest) kz_fatal(nullptr, "post effects: %08X is gone", ea);
         if (scale > 1) { // tests: every pixel as a square of them
-            const u32 row = pitch / 4, big = size * k2; guest_read(ea, size); ring_room(big + 64, 0); RingPtr r = ring_alloc(big, 16); u32* o = (u32*)r.p; for (u32 y = 0; y < h * scale; y++) for (u32 x = 0; x < row * scale; x++) o[y * row * scale + x] = ld32(guest(ea) + y / scale * pitch + x / scale * 4);
+            const u32 big = size * k2; guest_read(ea, size); ring_room(big + 64, 0); RingPtr r = ring_alloc(big, 16); enlarge(ea, pitch, h, scale, (u32*)r.p);
             const VkDeviceSize from = r.off, to = (VkDeviceSize)(ea - base) * k2; cmd_fn([=](VkCommandBuffer cb) { VkBufferCopy c{ from, to, big }; vkCmdCopyBuffer(cb, ring.b, mirror.b, 1, &c); }); return; }
         guest_read(ea, size); ring_room(size + 64, 0); RingPtr r = ring_alloc(size, 16); const u32* g = (const u32*)guest(ea); u32* o = (u32*)r.p; for (u32 k = 0; k < size / 4; k++) o[k] = __builtin_bswap32(g[k]);
         const VkDeviceSize from = r.off, to = ea - base; cmd_fn([=](VkCommandBuffer cb) { VkBufferCopy c{ from, to, size }; vkCmdCopyBuffer(cb, ring.b, mirror.b, 1, &c); }); };
@@ -156,10 +189,11 @@ std::vector<u8> post_read_scaled(u32 ea, u32 size, u32 scale) { // what a run at
     const VkDeviceSize from = (VkDeviceSize)(ea - base) * scale * scale; size *= scale * scale; Buffer b = buffer_create(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true); cmd_fn([=](VkCommandBuffer cb) { VkBufferCopy c{ from, 0, size }; vkCmdCopyBuffer(cb, mirror.b, b.b, 1, &c); VkMemoryBarrier m{ VK_STRUCTURE_TYPE_MEMORY_BARRIER }; m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; m.dstAccessMask = VK_ACCESS_HOST_READ_BIT; vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &m, 0, nullptr, 0, nullptr); });
     batch_wait(cur->id); std::vector<u8> r(size); for (u32 k = 0; k < size; k += 4) { u32 v; memcpy(&v, b.mem.map + k, 4); v = __builtin_bswap32(v); memcpy(&r[k], &v, 4); } buffer_destroy(b); return r;
 }
-Image* post_texture(const TexDesc& d) { if (!surface_near(d.ea)) return nullptr; /* post_submit marks its pictures */
+Image* post_texture(const TexDesc& d, bool gamma) { if (!surface_near(d.ea)) return nullptr; /* post_submit marks its pictures */
     if (!post_on_gpu.load(std::memory_order_acquire)) return nullptr;
-    { std::unique_lock g(lock); if (have_pending) { bool ours = false; for (auto& n : pending.nodes) ours |= n.dst == d.ea; if (ours) { std::swap(done, pending); have_pending = false; have_done = true; serial++; g.unlock(); post_run(done, false); } } if (!have_done) return nullptr; }
+    { std::unique_lock g(lock); if (have_pending) { bool ours = false; for (auto& n : pending.nodes) ours |= n.dst == d.ea; if (ours) { std::swap(done, pending); have_pending = false; have_done = true; serial++; g.unlock(); if (!run_on_images(done)) post_run(done, false); } } if (!have_done) return nullptr; }
     const PostNode* n = nullptr; for (auto& x : done.nodes) if (x.dst == d.ea) n = &x; if (!n || n->wide || d.w != n->w || d.h != n->h || d.pitch != n->ds || !d.linear || d.levels != 1 || (d.fmt & 0x9F) != 0x85) return nullptr;
+    if (hd_on) { Image* i = gamma ? nullptr : d.ea == hd.result && d.w == 640 ? hd_result() : d.ea == hd.grain && d.w == 160 ? hd_grain() : nullptr; if (i) { i->last_batch = cur->id; return i; } static u32 told; if (++told <= 5) kz_log("post effects: %08X %ux%u is read too, which the way on images does not make", d.ea, d.w, d.h); hd_on = false; post_run(done, false); }
     struct Out { u32 ea, w, h; Image* i; u64 serial, checked = 0; u32 scale = 1; }; static std::vector<Out> outs; Out* o = nullptr; for (auto& x : outs) if (x.ea == d.ea && x.w == d.w && x.h == d.h) o = &x;
     if (!o) { outs.push_back({ d.ea, d.w, d.h, image_create({ VK_FORMAT_B8G8R8A8_UNORM, d.w, d.h, 1, 1, 1, 1, false, true, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT }), 0 }); o = &outs.back(); }
     if (o->scale != run_scale) { image_release(o->i); o->scale = run_scale; o->serial = 0; texture_epoch++; o->i = image_create({ VK_FORMAT_B8G8R8A8_UNORM, d.w * run_scale, d.h * run_scale, 1, 1, 1, 1, false, true, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT }); }

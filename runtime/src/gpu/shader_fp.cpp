@@ -50,7 +50,7 @@ struct Inst {
     u32 cc_swz(int c) const { return bits(w[1], 21 + 2 * c, 2); }
     u32 cc_dst() const { return bits(w[1], 30, 1); }
     u32 cc_src() const { return w[1] >> 31; }
-    u32 src_prec(int k) const { return bits(w[2], 19 + 2 * k, 2); }
+    u32 src_prec(int k) const { return bits(w[2], 19 + 3 * k, 3); } // the limit on operand k: 0 none, 1 half, 2 -2..2, 3 -1..1, 4 0..1, 5 (only on MAX x, 0) no limit
     u32 scale() const { return bits(w[2], 28, 3); }
     bool indexed() const { return bits(w[3], 30, 1); }
     bool uncorrected() const { return w[3] >> 31; }
@@ -321,12 +321,12 @@ void Fp::exec(const Inst& i, u32 quad) {
         } else fail("source type", s.type, quad);
         float kv; // a constant stays one
         if (s.abs) v = kf(v, kv) ? f(std::bit_cast<float>(std::bit_cast<u32>(kv) & 0x7FFFFFFFu)) : ext(GLSLstd450FAbs, t_f32, { v });
-        if (i.src_prec(k) >= 2) v = fixed(v, i.src_prec(k));
+        if (u32 p = i.src_prec(k); p == 2 || p == 3) v = fixed(v, p); else if (p == 4) v = clampf(v, 0, 1); else if (p > 5) fail("operand limit", p, quad);
         if (s.neg) v = kf(v, kv) ? f(-kv) : op(spv::OpFNegate, t_f32, { v });
         return cache[k][c] = v;
     };
     const Src& s0 = i.s[0];
-    bool bit_source = s0.type == 0 && !s0.half && !s0.abs && !s0.neg && i.src_prec(0) < 2;
+    bool bit_source = s0.type == 0 && !s0.half && !s0.abs && !s0.neg && (i.src_prec(0) < 2 || i.src_prec(0) == 5);
     // A plain copy between full registers moves the bits: packed integers may look like NaNs or denormals.
     if (o == MOV && bit_source && !i.half() && !i.no_dst() && !i.cc_set() && always && !i.sat() && !i.scale() && !i.prec()) {
         Comp t[4]; for (int c = 0; c < 4; c++) if (i.mask(c)) { comp_bits(r[s0.reg][s0.swz[c]]); t[c] = r[s0.reg][s0.swz[c]]; }

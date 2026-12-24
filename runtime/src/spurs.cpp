@@ -68,6 +68,11 @@ static void shut_down(Inst& in, u32 wid) { // lock held
 static void spurs_line_stored(SpuThread& t, u32 ea) {
     Inst& in = *((Worker*)t.owner)->in; u8* g = P(ea); u32 more = 0, who = 0;
     for (u32 i = 0; i < WKL_MAX; i++) if (g[S_READY + i] > t.res_data[S_READY + i]) more = in.nspus, who |= 1u << in.w[i].group;
+    if (int from = ((Worker*)t.owner)->wid; t.wrote && from >= 0) for (u32 i = 0; i < WKL_MAX; i++) // what this program itself changed: it has added a job to another list
+        if (t.wrote[S_READY + i] > t.res_data[S_READY + i] && (int)i != from) {
+            if (in.w[from].ts) { const u64 key = (u64)i << 32 | (u32)ld64(t.ls + LS_TASKSET + T_INFO + 16); for (auto& f : in.feeders) { u64 v = f.load(std::memory_order_relaxed); if (v == key || (!v && f.compare_exchange_strong(v, key)) || v == key) break; } }
+            if (!(in.fed_by[i].load(std::memory_order_relaxed) >> from & 1)) in.fed_by[i] |= 1u << from;
+        }
     if (jobs_on && in.nspus > 1) for (u32 i = 0; i < WKL_MAX; i++) if (g[S_READY + i] != t.res_data[S_READY + i]) timeline("ready by spu", i << 16 | ((Worker*)t.owner)->index, t.res_data[S_READY + i] << 8 | g[S_READY + i]);
     if (u32 sig = ld16(g + S_SIGNAL) & ~ld16(t.res_data + S_SIGNAL)) { more = std::max(more, 1u); for (u32 i = 0; i < WKL_MAX; i++) if (sig & (0x8000 >> i)) who |= 1u << in.w[i].group; }
     if (g[S_MESSAGE]) {
@@ -494,7 +499,7 @@ static u32 remove_workload(Inst& in, u32 i) { // lock held
     if (in.w[i].state != ST_REMOVABLE) return POLICY_E | E_STAT;
     line_update(in.ea, [&](u8* g) { g[S_READY + i] = 0; return true; });
     line_update(in.ea + 0x80, [&](u8* g) { g[i] = ST_NONE; st32(g + S_ENABLED - 0x80, ld32(g + S_ENABLED - 0x80) & ~(0x80000000u >> i)); return true; });
-    in.w[i] = {}; return OK;
+    in.w[i] = {}; in.fed_by[i] = 0; for (auto& f : in.fed_by) f &= ~(1u << i); for (auto& f : in.feeders) if (u64 v = f.load(); v && v >> 32 == i) f = 0; return OK;
 }
 HLE(cellSpursRemoveWorkload) { INST(in, A(0)); WKL(in, A32(1)); RET(remove_workload(*in, A32(1))); }
 HLE(cellSpursReadyCountStore) { // (spurs, id, value)
@@ -513,11 +518,32 @@ HLE(cellSpursSetPriorities) { // (spurs, id, priorities[8])
     INST(in, A(0)); if (!A32(2)) RET(POLICY_E | E_NULL); for (int i = 0; i < 8; i++) if (P(A(2))[i] > 15) RET(POLICY_E | E_INVAL);
     WKL(in, A32(1)); memcpy(w.prio, P(A(2)), 8); memcpy(P(in->ea + S_WKLINFO + A32(1) * 32 + 24), w.prio, 8); lock.unlock(); kick(*in, in->nspus); RET(OK);
 }
+// The engine empties a job list once it is told that all of its jobs are done. But jobs also come from jobs of other lists: particle jobs add theirs to jm_gfx and jm_havok.
+// While paused, the main thread empties jm_gfx with particle jobs still running; a job added between its last check and clearing was lost and deadlocked the game (K2XPC issue 70).
+static bool feeder_task(Inst& in, u32 i, const Taskset& ts) {
+    const Set go = (runnable_tasks(P(ts.ea)) | set_load(P(ts.ea) + T_RUNNING)) & set_load(P(ts.ea) + T_ENABLED); if (!any(go)) return false;
+    for (u32 id = 0; id < 128; id++) if (any(go & bit_of(id))) { const u64 key = (u64)i << 32 | (u32)ld64(P(ts.ea + T_INFO + id * T_INFO_SIZE + 16)); for (auto& f : in.feeders) if (f.load(std::memory_order_relaxed) == key) return true; }
+    return false;
+}
+static bool list_open(Inst& in, u32 i) { // lock held
+    static const bool on = [] { const char* e = getenv("KZ_FEED_WAIT"); return !e || *e != '0'; }();
+    Workload& w = in.w[i]; const u32 from = in.fed_by[i].load(); bool open = false; if (!on || !from || w.state != ST_RUNNABLE) return false;
+    for (u32 k = 0; k < WKL_MAX && !open; k++) if (from >> k & 1) { auto& f = in.w[k]; open = f.ts ? feeder_task(in, i, *f.ts) : f.cont || (f.state == ST_RUNNABLE && ld8(P(in.ea + S_READY + k))); }
+    if (!open) open = ld8(P(in.ea + S_READY + i)) != 0;
+    if (!open) { w.open_since = 0; return false; }
+    const u64 now = gcm_time_ns() / 1000000; if (!w.open_since) w.open_since = now;
+    if (now - w.open_since < 2000) return true;
+    if (now - w.open_since < 100000) { kz_log("SPURS %08X: workload %u is fed by %X, which do not finish; not waiting for them", in.ea, i, from); w.open_since = now - 100000; }
+    return false;
+}
 HLE(cellSpursGetWorkloadInfo) { // (spurs, id, info[48]). The engine takes "ready count 0 and contention 0" to mean that all jobs are done.
     INST(in, A(0)); u32 o = A32(2); if (!o) RET(POLICY_E | E_NULL); WKL(in, A32(1)); u32 i = A32(1);
     st64(P(o), w.arg); memcpy(P(o + 8), w.prio, 8); st32(P(o + 16), w.module); st32(P(o + 20), w.size); st32(P(o + 24), w.cls_ea); st32(P(o + 28), w.name_ea);
-    st8(P(o + 32), (u8)w.cont); st8(P(o + 33), 1); st8(P(o + 34), (u8)w.max_cont); st8(P(o + 35), ld8(P(in->ea + S_READY + i)));
-    st8(P(o + 36), (u8)w.idle_request); st8(P(o + 37), (ld16(P(in->ea + S_SIGNAL)) & 0x8000 >> i) != 0); memset(P(o + 38), 0, 10); RET(OK);
+    const bool wait = !w.cont && list_open(*in, i); if (w.cont) w.open_since = 0;
+    st8(P(o + 32), (u8)(wait ? 1 : w.cont)); st8(P(o + 33), 1); st8(P(o + 34), (u8)w.max_cont); st8(P(o + 35), ld8(P(in->ea + S_READY + i)));
+    st8(P(o + 36), (u8)w.idle_request); st8(P(o + 37), (ld16(P(in->ea + S_SIGNAL)) & 0x8000 >> i) != 0); memset(P(o + 38), 0, 10);
+    if (wait) { lock.unlock(); std::this_thread::yield(); }
+    RET(OK);
 }
 
 // ---- tasksets

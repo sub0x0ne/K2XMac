@@ -271,7 +271,8 @@ static constexpr u32 KEY_VERSION = 1u << 16 | (u32)sizeof(PipeKey);       // rai
 void pipeline_init(const std::string& d, u32 threads) {
     dir = d; std::vector<u8> data;
     auto read = [&](const char* n) { data.clear(); if (dir.empty()) return; if (FILE* f = fopen((dir + n).c_str(), "rb")) { fseek(f, 0, SEEK_END); data.resize(ftell(f)); rewind(f); data.resize(fread(data.data(), 1, data.size(), f)); fclose(f); } };
-    read("/driver_cache.bin"); VkPipelineCacheCreateInfo ci{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO }; ci.initialDataSize = data.size(); ci.pInitialData = data.data(); VKC(vkCreatePipelineCache(vk.dev, &ci, nullptr, &cache)); // the driver ignores data of another driver
+    read("/driver_cache.bin"); VkPipelineCacheCreateInfo ci{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO }; ci.initialDataSize = data.size(); ci.pInitialData = data.data(); // the driver ignores data of another driver
+    if (const VkResult e = vkCreatePipelineCache(vk.dev, &ci, nullptr, &cache); e != VK_SUCCESS) { kz_log("gpu: the driver refuses driver_cache.bin (%d, %zu bytes): it is damaged and is built anew", (int)e, data.size()); ci.initialDataSize = 0; ci.pInitialData = nullptr; VKC(vkCreatePipelineCache(vk.dev, &ci, nullptr, &cache)); }
     u32 n = threads ? threads : std::max(1u, cpu_count() / 2 - 1); for (u32 i = 0; i < n; i++) std::thread(worker).detach();
     if (dir.empty()) return;
     // One running game writes the list; further ones only read it.

@@ -1,6 +1,7 @@
 // Small module runner, not a disc loader. Modules are native code.
 #include "boot.h"
 #include "hle.h"
+#include "pad_input.h"
 #ifdef KZ_MOLTENVK
 #ifdef KZ_UPSTREAM_GPU
 #include "gpu/vk.h"
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
         if (!choice.user_dir.empty()) setenv("KZ_USER", choice.user_dir.c_str(), 1);
         if (!choice.gpu_cache_dir.empty()) setenv("KZ_GPU_CACHE", choice.gpu_cache_dir.c_str(), 1);
         if (!choice.programs_path.empty()) setenv("KZ_PROGRAMS", choice.programs_path.c_str(), 1);
+        macpad::set_remap(choice.pad_remap);
         boot = true;
         eboot_arg = choice.eboot_path;
         module_arg = choice.module_path;
@@ -141,6 +143,11 @@ int main(int argc, char** argv) {
     } else {
         if (boot) { eboot_arg = argv[2]; module_arg = argv[3]; }
         else { module_arg = argv[1]; }
+        if (const char* env_remap = std::getenv("KZ_PAD_REMAP"); env_remap && *env_remap) {
+            macpad::PadRemap remap;
+            if (macpad::pad_remap_parse(env_remap, remap)) macpad::set_remap(remap);
+            else std::fprintf(stderr, "warning: ignoring invalid KZ_PAD_REMAP='%s'\n", env_remap);
+        }
     }
     mem_init();
     guest_base.store(reinterpret_cast<uintptr_t>(g_mem));

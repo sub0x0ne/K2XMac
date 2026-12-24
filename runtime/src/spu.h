@@ -34,7 +34,7 @@ struct SpuThread {
     u32 (*stop)(SpuThread&, u32 signal, u32 pc) = nullptr; // returns the next pc or kSpuExit; nullptr: every stop is fatal
     u32 (*event)(SpuThread&, u32 port, u32 d0, u32 d1) = nullptr; // sends an event through an SPU port, returns the lv2 result
     void (*line_stored)(SpuThread&, u32 line) = nullptr;   // after a conditional store to watch_line
-    u32 watch_line = 0;
+    u32 watch_line = 0; const u8* wrote = nullptr;          // what that store put there (null: not a conditional store); res_data is what was there before
     void* owner = nullptr;
 };
 

@@ -17,13 +17,13 @@ constexpr u32 L = LOCAL_EA, IO = 0x20000000;
 // ---- fragment programs
 struct FSrc { u32 type = 0, reg = 0, half = 0, swz = 0xE4, neg = 0, abs = 0; };
 inline FSrc fr(u32 r, u32 swz = 0xE4) { return { 0, r, 0, swz }; } inline FSrc fh(u32 r, u32 swz = 0xE4) { return { 0, r, 1, swz }; } inline FSrc fin(u32 swz = 0xE4) { return { 1, 0, 0, swz }; } inline FSrc fk(u32 swz = 0xE4) { return { 2, 0, 0, swz }; }
-struct FOp { u32 op, dst = 0, half = 0, mask = 15; FSrc a{}, b{}, c{}; u32 input = 0, tex = 0, prec = 0, sat = 0, cc_set = 0, cc = 7, no_dst = 0; float k[4]{}; };
+struct FOp { u32 op, dst = 0, half = 0, mask = 15; FSrc a{}, b{}, c{}; u32 input = 0, tex = 0, prec = 0, sat = 0, cc_set = 0, cc = 7, no_dst = 0; float k[4]{}; u32 limit[3]{}; };
 struct FProgram { // writes big-endian half-swapped microcode
     std::vector<u8> code; std::vector<u32> consts;
     void word(u32 v) { u32 s = v << 16 | v >> 16; for (int i = 3; i >= 0; i--) code.push_back((u8)(s >> (8 * i))); }
     FProgram& op(const FOp& o) {
         auto s = [](const FSrc& x, bool first) { return x.type | x.reg << 2 | x.half << 8 | x.swz << 9 | x.neg << 17 | (first ? 0 : x.abs << 18); };
-        word(o.dst << 1 | o.half << 7 | o.cc_set << 8 | o.mask << 9 | o.input << 13 | o.tex << 17 | o.prec << 22 | (o.op & 63) << 24 | o.no_dst << 30 | o.sat << 31); word(s(o.a, true) | o.cc << 18 | 0xE4u << 21 | o.a.abs << 29); word(s(o.b, false)); word(s(o.c, false));
+        word(o.dst << 1 | o.half << 7 | o.cc_set << 8 | o.mask << 9 | o.input << 13 | o.tex << 17 | o.prec << 22 | (o.op & 63) << 24 | o.no_dst << 30 | o.sat << 31); word(s(o.a, true) | o.cc << 18 | 0xE4u << 21 | o.a.abs << 29); word(s(o.b, false) | (o.limit[0] | o.limit[1] << 3 | o.limit[2] << 6) << 19); word(s(o.c, false));
         if (o.a.type == 2 || o.b.type == 2 || o.c.type == 2) { consts.push_back((u32)code.size() / 16); for (float f : o.k) word(std::bit_cast<u32>(f)); } return *this;
     }
     void end() { size_t at = consts.empty() || consts.back() * 16 + 16 != code.size() ? code.size() - 16 : code.size() - 32; code[at + 1] |= 1; } // bit 0 of the first word sits in the second byte

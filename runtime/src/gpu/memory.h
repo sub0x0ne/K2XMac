@@ -79,6 +79,7 @@ bool surface_holds(u32 ea);                                            // a texe
 void surface_flush_page(u32 ea);                                       // for watch_service
 Surface* surface_find(u32 ea, u32 size);                               // the owned surface that starts at ea, if any
 bool surface_copy(Surface* s, u32 sx, u32 sy, u32 sw, u32 sh, Surface* d, u32 dx, u32 dy, u32 dw, u32 dh, bool linear); // scaled copy between surfaces, false if the formats do not allow it
+Image* surface_own_image(u32 ea, u32 w, u32 h, u32 scale);             // the picture drawn there at scale times the console's size (post_hd.cpp), or nullptr
 bool surface_to_buffer(u32 ea, u32 pitch, u32 h, VkBuffer b, VkDeviceSize at, u32 scale = 1, bool ask = false); // the picture drawn there, at the size the engine asked for times scale, as words in host order; false: guest memory has the newest, or it is not of that size. ask: only say whether it could
 // Is this address in a page that a surface, or a picture of the post effects, has ever covered? If not, a texture there can only be an ordinary one.
 void surface_mark(u32 ea, u32 size); bool surface_near(u32 ea);

@@ -40,10 +40,10 @@ void fragment(const u8* code, u32 control, const Pixel in[4], Result out[4], con
         const u8* cp = p + 16; float k4[4]; if (have_const) for (int i = 0; i < 4; i++) k4[i] = std::bit_cast<float>(word(cp + i * 4));
         float a[4][3][4]{}; // lane, operand, component
         for (int L = 0; L < 4; L++) for (int k = 0; k < ns; k++) {
-            u32 s = w[1 + k], type = s & 3, reg = s >> 2 & 63; bool hf = s >> 8 & 1, neg = s >> 17 & 1, ab = k ? s >> 18 & 1 : s >> 29 & 1; u32 pr = w[2] >> (19 + 2 * k) & 3, inp = w[0] >> 13 & 15;
+            u32 s = w[1 + k], type = s & 3, reg = s >> 2 & 63; bool hf = s >> 8 & 1, neg = s >> 17 & 1, ab = k ? s >> 18 & 1 : s >> 29 & 1; u32 pr = w[2] >> (19 + 3 * k) & 7, inp = w[0] >> 13 & 15;
             for (int c = 0; c < 4; c++) { u32 z = s >> (9 + 2 * c) & 3; float v;
                 if (type == 0) v = hf ? g[L].half(reg, z) : g[L].full(reg, z); else if (type == 1) { v = in[L].in[inp][z]; if (w[3] >> 31) v *= in[L].in[0][3]; } else if (type == 2) v = k4[z]; else bad("source type", type);
-                if (ab) v = std::fabs(v); if (pr == 2) v = lim(std::nearbyintf(v * 1024) / 1024, -2, 2047 / 1024.f); if (pr == 3) v = lim(std::nearbyintf(v * 256) / 256, -1, 1); a[L][k][c] = neg ? -v : v; }
+                if (ab) v = std::fabs(v); if (pr == 2) v = lim(std::nearbyintf(v * 1024) / 1024, -2, 2047 / 1024.f); if (pr == 3) v = lim(std::nearbyintf(v * 256) / 256, -1, 1); if (pr == 4) v = lim(v, 0, 1); a[L][k][c] = neg ? -v : v; }
         }
         float res[4][4]{}; u32 bits[4]{}; bool packed = false;
         for (int L = 0; L < 4; L++) {

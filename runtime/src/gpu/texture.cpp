@@ -189,7 +189,10 @@ Image* texture_get(const TexDesc& d) {
     const Format& f = *format_of(d.fmt); if (!e.bytes) { e.bytes = tex_size(d); cache_bytes += e.bytes; if ((u64)d.ea + e.bytes > 1ull << 32) kz_fatal(nullptr, "gpu: texture at %08X, %ux%u format %02X, runs out of memory", d.ea, d.w, d.h, d.fmt); }
     guest_read(d.ea, e.bytes); bool hot; u64 s = watch_sum(d.ea, e.bytes, false, hot);
     if (e.image && s == e.sum && !hot) { e.epoch = ep; e.hot = false; return e.image; }
-    s = watch_sum(d.ea, e.bytes, true, hot);                             // protect first, then read: a write that races with the copy is seen next time
+    // Protect first, then read: a write that races with the copy is seen next time. Skip page protection
+    // for tiny textures (<= 1 KB): light probes are written into fresh memory every frame and 16 KB page faults cost far more than hashing.
+    static const u32 small = [] { const char* v = getenv("KZ_SMALL_WATCH"); return v ? (u32)atoi(v) : 1024u; }();
+    s = watch_sum(d.ea, e.bytes, e.bytes > small, hot);
     stat_texture_hashes++; u64 h = hash_bytes(guest(d.ea), e.bytes); e.epoch = ep; e.tick = guest_tick; e.hot = hot; e.sum = s;
     if (e.image && h == e.hash) return e.image;                          // a neighbour on the same page changed
     if (trace) kz_log("trace: upload %08X %ux%u format %02X levels %u, %u bytes%s%s", d.ea, d.w, d.h, d.fmt, d.levels, e.bytes, e.image ? ", changed" : ", new", hot ? ", hot" : "");

@@ -7,7 +7,9 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 
 namespace {
@@ -22,6 +24,27 @@ struct Sources {
     PadState pad{}, pending{};
     macpad::RumbleSink rumble=nullptr;
 } input;
+macpad::PadRemap active_remap{};
+
+constexpr const char* kButtonTokens[macpad::kPadButtonCount] = {
+    "select", "l3", "r3", "start", "up", "right", "down", "left",
+    "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"
+};
+
+std::string_view trim_view(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+}
+
+bool iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) return false;
+    }
+    return true;
+}
 
 void rumble_off(macpad::RumbleSink fn) {
     if (fn) fn(0, 0);
@@ -93,9 +116,10 @@ void key(Key k,bool down) {
         input.held|=bit(k);
     } else input.held&=~bit(k);
 }
-void controller(const PadState& state) {
+void controller(const PadState& raw_state) {
     std::lock_guard guard(lock);
     if (!input.focused) return;
+    const PadState state = pad_remap_apply(raw_state, active_remap);
     // Preserve a short press until a successful GetData, not GetInfo2.
     input.pending.d1|=state.d1&~input.pad.d1;
     input.pending.d2|=state.d2&~input.pad.d2;
@@ -115,6 +139,139 @@ void disconnect() {
 void rumble_sink(RumbleSink fn) {
     std::lock_guard guard(lock);
     input.rumble = fn;
+}
+void set_remap(const PadRemap& remap) {
+    std::lock_guard guard(lock);
+    for (int i = 0; i < kPadButtonCount; ++i) {
+        active_remap.map[i] = (remap.map[i] < kPadButtonCount || remap.map[i] == kPadButtonUnbound)
+            ? remap.map[i] : uint8_t(i);
+    }
+}
+PadRemap get_remap() {
+    std::lock_guard guard(lock);
+    return active_remap;
+}
+
+bool PadRemap::operator==(const PadRemap& o) const {
+    return std::memcmp(map, o.map, sizeof(map)) == 0;
+}
+
+PadRemap pad_remap_preset(PadPreset preset) {
+    PadRemap r;
+    if (preset == PadPreset::ModernTriggers) {
+        // Swap L2 <-> L1 and R2 <-> R1 (pair with in-game Alternate 2 for Hold-L2 Aim, R2 Fire).
+        r.map[int(Key::L2)] = uint8_t(Key::L1);
+        r.map[int(Key::R2)] = uint8_t(Key::R1);
+        r.map[int(Key::L1)] = uint8_t(Key::L2);
+        r.map[int(Key::R1)] = uint8_t(Key::R2);
+    } else if (preset == PadPreset::ModernStandard1) {
+        // Works immediately on default Standard 1: L2 Aim (R3), R2 Fire (R1), L1 Cover (L2), R1 Grenade (R2), R3 Melee (L1).
+        r.map[int(Key::L2)] = uint8_t(Key::R3);
+        r.map[int(Key::R2)] = uint8_t(Key::R1);
+        r.map[int(Key::L1)] = uint8_t(Key::L2);
+        r.map[int(Key::R1)] = uint8_t(Key::R2);
+        r.map[int(Key::R3)] = uint8_t(Key::L1);
+    }
+    return r;
+}
+
+PadPreset pad_remap_detect_preset(const PadRemap& remap) {
+    if (remap == pad_remap_preset(PadPreset::Original)) return PadPreset::Original;
+    if (remap == pad_remap_preset(PadPreset::ModernTriggers)) return PadPreset::ModernTriggers;
+    if (remap == pad_remap_preset(PadPreset::ModernStandard1)) return PadPreset::ModernStandard1;
+    return PadPreset::Custom;
+}
+
+const char* pad_button_token(int idx) {
+    if (idx == kPadButtonUnbound) return "none";
+    if (idx >= 0 && idx < kPadButtonCount) return kButtonTokens[idx];
+    return nullptr;
+}
+
+int pad_button_from_token(std::string_view token) {
+    token = trim_view(token);
+    if (iequals(token, "none") || iequals(token, "disabled") || iequals(token, "unbound")) {
+        return kPadButtonUnbound;
+    }
+    for (int i = 0; i < kPadButtonCount; ++i) {
+        if (iequals(token, kButtonTokens[i])) return i;
+    }
+    return -1;
+}
+
+std::string pad_remap_format(const PadRemap& remap) {
+    std::string out;
+    for (int i = 0; i < kPadButtonCount; ++i) {
+        if (remap.map[i] == uint8_t(i)) continue;
+        const char* dst = pad_button_token(remap.map[i]);
+        if (!dst) continue;
+        if (!out.empty()) out.push_back(',');
+        out += kButtonTokens[i];
+        out.push_back('=');
+        out += dst;
+    }
+    return out.empty() ? "default" : out;
+}
+
+bool pad_remap_parse(std::string_view spec, PadRemap& out) {
+    spec = trim_view(spec);
+    if (spec.empty() || iequals(spec, "default") || iequals(spec, "original")) {
+        out = pad_remap_preset(PadPreset::Original);
+        return true;
+    }
+    if (iequals(spec, "modern_triggers") || iequals(spec, "modern_alt2") || iequals(spec, "modern")) {
+        out = pad_remap_preset(PadPreset::ModernTriggers);
+        return true;
+    }
+    if (iequals(spec, "modern_standard1") || iequals(spec, "modern_std1")) {
+        out = pad_remap_preset(PadPreset::ModernStandard1);
+        return true;
+    }
+    PadRemap result;
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        size_t comma = spec.find(',', pos);
+        std::string_view part = trim_view(comma == std::string_view::npos
+            ? spec.substr(pos) : spec.substr(pos, comma - pos));
+        pos = (comma == std::string_view::npos) ? spec.size() : comma + 1;
+        if (part.empty()) continue;
+        const size_t eq = part.find('=');
+        if (eq == std::string_view::npos) return false;
+        const int src = pad_button_from_token(part.substr(0, eq));
+        const int dst = pad_button_from_token(part.substr(eq + 1));
+        if (src < 0 || src >= kPadButtonCount) return false;
+        if (dst < 0 || (dst >= kPadButtonCount && dst != kPadButtonUnbound)) return false;
+        result.map[src] = uint8_t(dst);
+    }
+    out = result;
+    return true;
+}
+
+PadState pad_remap_apply(const PadState& raw, const PadRemap& remap) {
+    PadState out = raw;
+    out.d1 = 0;
+    out.d2 = 0;
+    out.l2 = 0;
+    out.r2 = 0;
+    for (int phys = 0; phys < kPadButtonCount; ++phys) {
+        const uint8_t dst = remap.map[phys];
+        if (dst >= kPadButtonCount) continue;
+        const bool pressed = (phys < 8)
+            ? ((raw.d1 & (1u << phys)) != 0)
+            : ((raw.d2 & (1u << (phys - 8))) != 0);
+        uint8_t pressure = 0;
+        if (phys == int(Key::L2)) pressure = raw.l2 ? raw.l2 : (pressed ? 255 : 0);
+        else if (phys == int(Key::R2)) pressure = raw.r2 ? raw.r2 : (pressed ? 255 : 0);
+        else pressure = pressed ? 255 : 0;
+
+        if (pressed) {
+            if (dst < 8) out.d1 |= uint8_t(1u << dst);
+            else out.d2 |= uint8_t(1u << (dst - 8));
+        }
+        if (dst == int(Key::L2)) out.l2 = std::max(out.l2, pressure);
+        else if (dst == int(Key::R2)) out.r2 = std::max(out.r2, pressure);
+    }
+    return out;
 }
 }
 HLE(cellPadInit) {

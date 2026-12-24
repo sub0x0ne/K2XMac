@@ -104,7 +104,17 @@ void sleep_us(u64 us) {
     if (us > 50) std::this_thread::sleep_until(deadline);
     else while (Steady::now() < deadline) _mm_pause();
 }
-void game_sleep(PPUContext& ctx) { sleep_us(ctx.r[3]); }
+void game_sleep(PPUContext& ctx) {
+    const u64 us = ctx.r[3];
+    // Level/section loading polls with 100 ms sleeps on the main thread (K2XPC 1.1.0);
+    // polling at 1 ms removes repeated 100 ms hitches when entering a new area.
+    if (us == 100000) {
+        static const u32 poll = [] { const char* e = std::getenv("KZ_LOAD_POLL"); return e ? (u32)std::atoi(e) : 1000u; }();
+        sleep_us(poll);
+        return;
+    }
+    sleep_us(us);
+}
 void thread_critical() { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); }
 void thread_start(GuestThread* t) {
     std::lock_guard guard(threads_lock);

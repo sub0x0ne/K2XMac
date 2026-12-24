@@ -1,4 +1,5 @@
 #pragma once
+#include "pad_input.h"
 #include <string>
 
 struct MacLauncherChoice {
@@ -7,6 +8,7 @@ struct MacLauncherChoice {
     int fps = 60;              // 30, 60, 120, -1 (unlocked)
     bool vsync = true;
     bool perf_monitor = true;
+    macpad::PadRemap pad_remap;
     std::string disc_dir;      // folder containing PS3_GAME/
     std::string update_dir;    // optional folder containing USRDIR/EBOOT.elf
     std::string eboot_path;    // resolved EBOOT.elf to boot

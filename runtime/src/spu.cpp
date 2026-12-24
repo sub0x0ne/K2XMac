@@ -208,7 +208,7 @@ static void putllc(SpuThread& t, u32 lsa, u32 ea) {
         if (res_lock_if(w, v)) { ok = line_store(ea, t.res_data, t.ls + (lsa & 0x3FF80)); res_unlock(w, v, ok); }
     }
     t.res_ea = 0; t.spin_count = 0; t.atomic_status = ok ? 0 : 1; t.atomic_ready = true;
-    if (ok && ea == t.watch_line && t.line_stored) t.line_stored(t, ea);
+    if (ok && ea == t.watch_line && t.line_stored) { t.wrote = t.ls + (lsa & 0x3FF80); t.line_stored(t, ea); t.wrote = nullptr; }
 }
 static void putlluc(SpuThread& t, u32 lsa, u32 ea) {
     ea &= ~127u; auto& w = res_word(ea); u32 v = res_lock(w);

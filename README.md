@@ -6,7 +6,7 @@ Rather than emulating a PlayStation 3, K2XMac statically recompiles the game's o
 
 > **Legal Notice:** K2XMac contains no copyrighted game code, data, shaders, textures, video, or audio. You must provide your own legal copy of Killzone 2 (disc files and decrypted update files). K2XMac does not decrypt anything.
 
-**[Download K2XMac 1.2.1 (`K2XMac.app`)](../../releases/latest)** · **[Developer & Port Notes](docs/MACOS.md)** · **[Upstream K2XPC](https://github.com/dodoflump/K2XPC)**
+**[Download K2XMac 1.3 (`K2XMac.app`)](../../releases/latest)** · **[Developer & Port Notes](docs/MACOS.md)** · **[Upstream K2XPC](https://github.com/dodoflump/K2XPC)**
 
 ---
 
@@ -28,7 +28,7 @@ Running natively on Apple Silicon at 1440p and a locked 60 fps:
 - **Stutter-Free Gameplay:** Automatically precompiles the Metal shader cache on first launch to eliminate in-game shader stutter.
 - **Smooth Cinematics & Fast Startup:** Pre-rendered cutscenes stay locked to their native 30 fps for smooth playback, then seamlessly return to your chosen gameplay frame rate. Intro skip and autosave timers are shortened so you reach the main menu in seconds.
 - **Reduced Input Latency:** Just-in-time frame pacing samples controller input as close to each frame's presentation as possible for responsive aiming.
-- **Full Controller Support:** Works with DualSense, DualShock 4, Xbox, 8BitDo, and other macOS-supported gamepads — including **Sixaxis motion/gyro controls** (with an `L1 + R1 + Left Stick` fallback for controllers without a gyro) and **dual-motor haptic feedback / rumble**.
+- **Full Controller Support & Custom Remapping:** Works with DualSense, DualShock 4, Xbox, 8BitDo, and other macOS-supported gamepads — including **Modern FPS button presets**, **full 16-button custom remapping**, **Sixaxis motion/gyro controls** (with an `L1 + R1 + Left Stick` fallback for controllers without a gyro), and **dual-motor haptic feedback / rumble**.
 - **Native macOS Audio:** Clean 48 kHz audio output with zero underruns or crackling.
 - **One-Click Setup:** Self-contained `K2XMac.app` bundle with a native macOS launcher that automatically builds your game files and shader cache into `~/Library/Application Support/K2XMac/` on first run — no terminal commands required.
 
@@ -49,6 +49,12 @@ Opening **`K2XMac.app`** presents a native macOS launcher where you can configur
 | **Frame Cap** | `30 fps`, `60 fps`, `120 fps`, `Unlocked` | Sets the gameplay frame rate cap (pre-rendered cinematics automatically stay at 30 fps) |
 | **Enable V-Sync** | `On` / `Off` | Synchronizes frames to your display refresh rate to prevent tearing |
 | **Display Performance Monitor** | `On` / `Off` | Shows a live FPS and frame-time graph in the top-right corner |
+
+### Controller
+| Option | Choices | Description |
+|---|---|---|
+| **Button Layout** | `Original (PS3 Default)`, `Modern FPS (Alternate 2)`, `Modern FPS (Standard 1)`, `Custom` | Choose between classic PS3 controls, Modern FPS trigger aiming/firing presets, or your own layout |
+| **Customize…** | All 16 controller buttons | Remap any physical controller button (triggers, bumpers, sticks, face buttons, D-pad, Start/Select) to any PS3 button |
 
 ### Game Folders & Cache
 | Option | Description |
@@ -83,7 +89,7 @@ Measured in retail gameplay on an **Apple M5 Pro** (1080p with full GPU post-pro
 
 ## Quick Start
 
-1. Download **`K2XMac-1.2.1-arm64.zip`** from [Releases](../../releases/latest), unzip it, and move `K2XMac.app` to `/Applications` (or any folder).
+1. Download **`K2XMac-1.3-arm64.zip`** from [Releases](../../releases/latest), unzip it, and move `K2XMac.app` to `/Applications` (or any folder).
 2. Because the app is not notarized with an Apple Developer ID, macOS Gatekeeper may block it on first open. Allow it once via **System Settings → Privacy & Security → Security → Open Anyway**:
 
    <p>

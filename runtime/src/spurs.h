@@ -51,6 +51,7 @@ struct Workload {
     u32 cont = 0;                    // SPUs running it or about to
     u32 claiming = 0;                // tasksets: workers on their way that have not taken a task yet
     u32 idle_request = 0, name_ea = 0, cls_ea = 0;
+    u64 open_since = 0;              // since when somebody waits for feeder workloads (ms)
 };
 struct PortSem { std::mutex m; std::condition_variable cv; u64 n = 0; };
 struct Port { u32 queue = 0; std::shared_ptr<PortSem> sem; bool used = false; };
@@ -66,6 +67,8 @@ struct Inst {
     u32 ea = 0, nspus = 0, task_workers = 0; s32 spu_prio = 0, ppu_prio = 0; bool exit_if_no_work = false; std::string prefix;
     std::mutex m; std::condition_variable changed;          // m guards workloads and scheduling decisions
     Workload w[WKL_MAX]; u32 unique = 0;
+    std::atomic<u32> fed_by[WKL_MAX] = {};                    // for each workload, the job lists and tasksets whose programs have added jobs to it (a bit for each)
+    std::atomic<u64> feeders[16] = {};                        // the tasks among them: workload fed << 32 | address of the task's program
     std::vector<std::unique_ptr<Worker>> workers;
     struct Bell { alignas(64) std::atomic<u32> epoch{ 0 }; std::atomic<u32> sleepers{ 0 }; } bells[GROUPS]; // one per group: work for one does not wake the others
     std::atomic<bool> quit{ false };

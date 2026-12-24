@@ -94,6 +94,71 @@ int main() {
     CHECK(call("cellPadSetActDirect", {0, act}) == 0 && last_small == 1 && last_large == 180);
     rumble_sink(nullptr);
     focus(false); focus(true);
+    // Controller button remapping presets, custom mappings, analog trigger handling, and serialization.
+    {
+        const PadRemap orig = pad_remap_preset(PadPreset::Original);
+        const PadRemap alt2 = pad_remap_preset(PadPreset::ModernTriggers);
+        const PadRemap std1 = pad_remap_preset(PadPreset::ModernStandard1);
+        CHECK(pad_remap_detect_preset(orig) == PadPreset::Original);
+        CHECK(pad_remap_detect_preset(alt2) == PadPreset::ModernTriggers);
+        CHECK(pad_remap_detect_preset(std1) == PadPreset::ModernStandard1);
+        CHECK(pad_remap_format(orig) == "default");
+
+        PadRemap parsed;
+        CHECK(pad_remap_parse(pad_remap_format(alt2), parsed) && parsed == alt2);
+        CHECK(pad_remap_parse(pad_remap_format(std1), parsed) && parsed == std1);
+        CHECK(pad_remap_parse("modern_triggers", parsed) && parsed == alt2);
+        CHECK(pad_remap_parse("modern_standard1", parsed) && parsed == std1);
+        CHECK(pad_remap_parse("cross=circle,circle=cross,select=none", parsed));
+        CHECK(pad_remap_detect_preset(parsed) == PadPreset::Custom);
+        CHECK(parsed.map[int(Key::Cross)] == uint8_t(Key::Circle));
+        CHECK(parsed.map[int(Key::Circle)] == uint8_t(Key::Cross));
+        CHECK(parsed.map[int(Key::Select)] == kPadButtonUnbound);
+        CHECK(!pad_remap_parse("bogus=cross", parsed));
+        CHECK(!pad_remap_parse("cross=bogus", parsed));
+        CHECK(!pad_remap_parse("missing_equals", parsed));
+
+        // ModernTriggers (Alternate 2): physical L2/R2 trigger PS3 L1/R1; physical L1/R1 supply full L2/R2 pressure.
+        set_remap(alt2);
+        CHECK(get_remap() == alt2);
+        PadState raw;
+        raw.d2 = 0x03; // physical L2 + R2
+        raw.l2 = 190;
+        raw.r2 = 210;
+        controller(raw);
+        CHECK(update() == 0 && button(3) == 0x0C && button(16) == 255 && button(17) == 255 && button(18) == 0 && button(19) == 0);
+        raw = {};
+        raw.d2 = 0x0C; // physical L1 + R1
+        controller(raw);
+        CHECK(update() == 0 && button(3) == 0x03 && button(18) == 255 && button(19) == 255 && button(16) == 0 && button(17) == 0);
+
+        // ModernStandard1: physical L2 -> R3, R2 -> R1, L1 -> L2 (255), R1 -> R2 (255), R3 -> L1.
+        set_remap(std1);
+        raw = {};
+        raw.d1 = 0x04; // physical R3
+        raw.d2 = 0x07; // physical L2 + R2 + L1
+        raw.l2 = 160;
+        raw.r2 = 220;
+        controller(raw);
+        // Expected PS3 output: d1 = R3 (0x04), d2 = L2 (0x01) | L1 (0x04) | R1 (0x08) = 0x0D, l2 = 255, r2 = 0
+        CHECK(update() == 0 && button(2) == 0x04 && button(3) == 0x0D && button(16) == 255 && button(17) == 255 && button(18) == 255 && button(19) == 0);
+
+        // Unbound button is suppressed; keyboard input remains unremapped.
+        PadRemap custom = orig;
+        custom.map[int(Key::Cross)] = kPadButtonUnbound;
+        set_remap(custom);
+        raw = {}; raw.d2 = 0x40; // physical Cross
+        controller(raw);
+        CHECK(update() == 0 && button(3) == 0);
+        key(Key::Cross, true);
+        CHECK(update() == 0 && button(3) == 0x40);
+        key(Key::Cross, false);
+
+        // Reset back to Original for subsequent tests.
+        set_remap(orig);
+        disconnect();
+        CHECK(update() == 0 && !button(2) && !button(3));
+    }
     // The guest polls from another thread. Never see a torn pair of stick samples.
     std::thread writer([]{
         for (int i=0;i<20000;++i) {
@@ -106,5 +171,5 @@ int main() {
     window(false);
     CHECK(update()==0x80121107 && !ld32(g_mem+data));
     CHECK(call("cellPadEnd",{})==0 && update()==0x80121103);
-    std::puts("pad: 16 buttons, axes, pressure, sensors, rumble, tap, blur, disconnect and concurrent guest reads passed");
+    std::puts("pad: 16 buttons, axes, pressure, sensors, rumble, remap, tap, blur, disconnect and concurrent guest reads passed");
 }

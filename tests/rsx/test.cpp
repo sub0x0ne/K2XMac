@@ -248,6 +248,15 @@ static void depth_state() {
     M(CLEAR_BUFFERS, 0xF3); M(BOUNDS_TEST, 1); MF(BOUNDS_MIN, .1f); MF(BOUNDS_MAX, .9f); M(DEPTH_FUNC, 0x207); M(DEPTH_WRITE, 0); rect(64, 64, 0, 0, 64, 64); if (vk.feat.depthBounds) check(px(A, 256, 3, 3) == 0, "stored depth 1 is outside .1 to .9"); M(CLEAR_DEPTH, 0x80000000); M(CLEAR_BUFFERS, 3); rect(64, 64, 0, 0, 64, 64); check(px(A, 256, 3, 3) != 0, "stored depth .5 is inside"); M(BOUNDS_TEST, 0);
 }
 
+static void operand_limits() { // each operand has a limit of its own: 2 is -2..2, 3 is -1..1, 4 is 0..1, taken after |x| and before the sign (the smoke of issue 80 fades with 3 on the second operand)
+    static const float in[4] = { 5, -5, .5f, -1.5f }; Rt r; r.fmt = 12; use_rt(r); use_pass_vp({ { 0, 0 }, { 7, 8 } });
+    auto lim = [](float v, u32 p) { return p == 2 ? std::min(std::max(v, -2.f), 2047 / 1024.f) : p == 3 ? std::min(std::max(v, -1.f), 1.f) : p == 4 ? std::min(std::max(v, 0.f), 1.f) : v; };
+    for (u32 k = 0; k < 3; k++) for (u32 p : { 0u, 2u, 3u, 4u, 5u }) for (u32 m = 0; m < 4; m++) { // R0 = x * 1 + 0, 1 * x + 0, 0 * 0 + x, with x the limited operand
+        FSrc x = fr(1); x.neg = m & 1; x.abs = m >> 1; FOp o{ .op = 4, .a = fk(0), .b = fk(0), .c = fk(0x55), .k = { 1, 0, 0, 0 } }; if (k == 2) o.a = o.b = fk(0x55); (k == 0 ? o.a : k == 1 ? o.b : o.c) = x; if (k == 2) x.abs = 0, o.c = x, o.c.abs = m >> 1; o.limit[k] = p;
+        clear_all(); FProgram f; f.op({ .op = 1, .dst = 1, .a = fin(), .input = 4 }); f.op(o); f.end(); load(f); attr(8, in[0], in[1], in[2], in[3]); rect(64, 64, 0, 0, 64, 64);
+        for (u32 c = 0; c < 4; c++) { float v = lim(m >> 1 ? std::fabs(in[c]) : in[c], p), want = m & 1 ? -v : v, got = pf(A, 1024, 20, 20, c); check(std::fabs(got - want) < 1e-3f, "operand %u, limit %u, sign %u, |x| %u: %g became %g, expected %g", k, p, m & 1, m >> 1, in[c], got, want); } }
+}
+
 static void bench() {
     Rt r; r.w = 1280; r.h = 720; use_rt(r); clear_all(); u32 tex = T + 0x800000, fp = next_fp; FProgram p; p.op({ .op = 0x17, .half = 1, .a = fin(), .input = 4 }); p.op({ .op = 2, .half = 1, .a = fh(0), .b = fk(), .k = { 1, 1, 1, 1 } }); p.op({ .op = 4, .half = 1, .a = fh(0), .b = fk(), .c = fh(0), .k = { .1f, 0, 0, 0 } }); p.end(); const u32 progs = 64, texs = 64, meshes = 256;
     for (u32 i = 0; i < progs; i++) p.put(fp + i * 256); guest_write(tex, texs * 4096); for (u32 i = 0; i < texs * 1024; i++) st32(g_mem + tex + i * 4, i * 2654435761u); use_pass_vp({ { 0, 0 }, { 7, 8 } });
@@ -270,7 +279,7 @@ int main(int argc, char** argv) {
     }
     if (mode == "programs") { int bad = program_tests(argc > 2 ? argv[2] : "gamedata/shaders/programs.bin", argc > 3 && argv[3][0] != '-' ? atoi(argv[3]) : ~0u); backend_wait(); vk_shutdown(); printf("%u validation errors\n", vk_errors.load()); return bad || vk_errors; }
     if (mode == "bench") { bench(); vk_shutdown(); return 0; }
-    static const std::pair<const char*, void (*)()> all[] = { { "clears", clears }, { "depth bytes", depth_bytes }, { "interpolation", interpolation }, { "vertex formats", vertex_formats }, { "bad addresses", bad_addresses }, { "primitives", primitives }, { "blending", blending }, { "stencil", stencil }, { "depth state", depth_state }, { "textures", textures }, { "constants", constants }, { "targets", targets_ }, { "antialiasing", antialiasing }, { "surfaces", surfaces }, { "shared memory", shared_memory }, { "transfers", transfers } };
+    static const std::pair<const char*, void (*)()> all[] = { { "clears", clears }, { "depth bytes", depth_bytes }, { "interpolation", interpolation }, { "vertex formats", vertex_formats }, { "bad addresses", bad_addresses }, { "primitives", primitives }, { "blending", blending }, { "stencil", stencil }, { "depth state", depth_state }, { "textures", textures }, { "constants", constants }, { "operand limits", operand_limits }, { "targets", targets_ }, { "antialiasing", antialiasing }, { "surfaces", surfaces }, { "shared memory", shared_memory }, { "transfers", transfers } };
     for (auto [n, f] : all) { scene = n; u32 c = checks, b = failures; reset_state(); f(); printf("%-16s %3u checks, %u failed\n", n, checks - c, failures - b); }
     backend_wait(); vk_shutdown(); printf("%u checks, %u failures, %u validation errors\n", checks, failures, vk_errors.load()); return failures || vk_errors ? 1 : 0;
 }

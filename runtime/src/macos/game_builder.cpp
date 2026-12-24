@@ -27,7 +27,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr int kBuildStampVersion = 2;
-constexpr int kShaderStampVersion = 2;
+constexpr int kShaderStampVersion = 3;
 
 fs::path self_executable_path() {
     uint32_t size = 0;

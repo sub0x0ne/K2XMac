@@ -94,28 +94,36 @@ void load_config(MacLauncherChoice& c) {
     if (const char* u = std::getenv("KZ_UPDATE"); u && *u) c.update_dir = u;
 
     std::ifstream f(config_file_path());
-    if (!f) return;
-    std::string line;
-    while (std::getline(f, line)) {
-        const size_t eq = line.find('=');
-        if (eq == std::string::npos) continue;
-        const std::string k = trim(line.substr(0, eq));
-        const std::string v = trim(line.substr(eq + 1));
-        if (k == "height") {
-            const int h = std::atoi(v.c_str());
-            if (h == 720 || h == 1080 || h == 1440 || h == 2160) c.height = h;
-        } else if (k == "fps") {
-            const int fps = std::atoi(v.c_str());
-            if (fps == 30 || fps == 60 || fps == 120 || fps == -1) c.fps = fps;
-        } else if (k == "vsync") {
-            c.vsync = (v != "0");
-        } else if (k == "perf_monitor") {
-            c.perf_monitor = (v != "0");
-        } else if (k == "disc_dir") {
-            c.disc_dir = v;
-        } else if (k == "update_dir") {
-            c.update_dir = v;
+    if (f) {
+        std::string line;
+        while (std::getline(f, line)) {
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = trim(line.substr(0, eq));
+            const std::string v = trim(line.substr(eq + 1));
+            if (k == "height") {
+                const int h = std::atoi(v.c_str());
+                if (h == 720 || h == 1080 || h == 1440 || h == 2160) c.height = h;
+            } else if (k == "fps") {
+                const int fps = std::atoi(v.c_str());
+                if (fps == 30 || fps == 60 || fps == 120 || fps == -1) c.fps = fps;
+            } else if (k == "vsync") {
+                c.vsync = (v != "0");
+            } else if (k == "perf_monitor") {
+                c.perf_monitor = (v != "0");
+            } else if (k == "disc_dir") {
+                c.disc_dir = v;
+            } else if (k == "update_dir") {
+                c.update_dir = v;
+            } else if (k == "pad_remap") {
+                macpad::PadRemap parsed;
+                if (macpad::pad_remap_parse(v, parsed)) c.pad_remap = parsed;
+            }
         }
+    }
+    if (const char* r = std::getenv("KZ_PAD_REMAP"); r && *r) {
+        macpad::PadRemap parsed;
+        if (macpad::pad_remap_parse(r, parsed)) c.pad_remap = parsed;
     }
 }
 
@@ -126,8 +134,60 @@ void save_config(const MacLauncherChoice& c) {
       << "fps=" << c.fps << "\n"
       << "vsync=" << (c.vsync ? 1 : 0) << "\n"
       << "perf_monitor=" << (c.perf_monitor ? 1 : 0) << "\n"
+      << "pad_remap=" << macpad::pad_remap_format(c.pad_remap) << "\n"
       << "disc_dir=" << c.disc_dir << "\n"
       << "update_dir=" << c.update_dir << "\n";
+}
+
+const char* short_button_label(int idx) {
+    switch (idx) {
+    case int(macpad::Key::Select):   return "Select";
+    case int(macpad::Key::L3):       return "L3";
+    case int(macpad::Key::R3):       return "R3";
+    case int(macpad::Key::Start):    return "Start";
+    case int(macpad::Key::Up):       return "Up";
+    case int(macpad::Key::Right):    return "Right";
+    case int(macpad::Key::Down):     return "Down";
+    case int(macpad::Key::Left):     return "Left";
+    case int(macpad::Key::L2):       return "L2";
+    case int(macpad::Key::R2):       return "R2";
+    case int(macpad::Key::L1):       return "L1";
+    case int(macpad::Key::R1):       return "R1";
+    case int(macpad::Key::Triangle): return "Triangle";
+    case int(macpad::Key::Circle):   return "Circle";
+    case int(macpad::Key::Cross):    return "Cross";
+    case int(macpad::Key::Square):   return "Square";
+    case macpad::kPadButtonUnbound:  return "Disabled";
+    default:                         return "?";
+    }
+}
+
+NSString* describe_pad_remap(const macpad::PadRemap& r) {
+    switch (macpad::pad_remap_detect_preset(r)) {
+    case macpad::PadPreset::Original:
+        return @"Standard PS3 DualShock 3 layout (L1/R1 shoulders, L2/R2 triggers).";
+    case macpad::PadPreset::ModernTriggers:
+        return @"Swaps L2↔L1 and R2↔R1. Select Alternate 2 in-game for Hold-L2 Aim and R2 Fire.";
+    case macpad::PadPreset::ModernStandard1:
+        return @"L2 → R3 (Aim), R2 → R1 (Fire), L1 → L2 (Cover), R1 → R2 (Grenade), R3 → L1 (Melee). Works on default Standard 1.";
+    case macpad::PadPreset::Custom: {
+        std::string summary;
+        int count = 0;
+        for (int i = 0; i < macpad::kPadButtonCount; ++i) {
+            if (r.map[i] == uint8_t(i)) continue;
+            if (count < 4) {
+                if (!summary.empty()) summary += ", ";
+                summary += short_button_label(i);
+                summary += " → ";
+                summary += short_button_label(r.map[i]);
+            }
+            ++count;
+        }
+        if (count > 4) summary += ", …";
+        return [NSString stringWithFormat:@"Custom (%d remapped): %s", count, summary.c_str()];
+    }
+    }
+    return @"";
 }
 
 NSString* stage_heading(MacBuildStage st) {
@@ -286,6 +346,236 @@ NSString* stage_heading(MacBuildStage st) {
 
 @end
 
+// ---- Modal Controller Button Remapping Dialog ----
+@interface K2XRemapSheetController : NSObject <NSWindowDelegate>
+@property(strong) NSWindow* window;
+@property(strong) NSMutableArray<NSPopUpButton*>* popups;
+@property(assign) macpad::PadRemap working;
+@property(assign) BOOL saved;
+@end
+
+@implementation K2XRemapSheetController
+
+struct RemapRowSpec {
+    int phys;
+    const char* label;
+};
+
+struct RemapChoiceSpec {
+    int target;
+    const char* title;
+};
+
+static const RemapRowSpec kLeftRows[8] = {
+    { int(macpad::Key::L2),     "L2 / LT:" },
+    { int(macpad::Key::R2),     "R2 / RT:" },
+    { int(macpad::Key::L1),     "L1 / LB:" },
+    { int(macpad::Key::R1),     "R1 / RB:" },
+    { int(macpad::Key::L3),     "L3 (L-Stick):" },
+    { int(macpad::Key::R3),     "R3 (R-Stick):" },
+    { int(macpad::Key::Start),  "Start / Menu:" },
+    { int(macpad::Key::Select), "Select / Share:" },
+};
+
+static const RemapRowSpec kRightRows[8] = {
+    { int(macpad::Key::Cross),    "Cross / A:" },
+    { int(macpad::Key::Circle),   "Circle / B:" },
+    { int(macpad::Key::Square),   "Square / X:" },
+    { int(macpad::Key::Triangle), "Triangle / Y:" },
+    { int(macpad::Key::Up),       "D-Pad Up:" },
+    { int(macpad::Key::Down),     "D-Pad Down:" },
+    { int(macpad::Key::Left),     "D-Pad Left:" },
+    { int(macpad::Key::Right),    "D-Pad Right:" },
+};
+
+static const RemapChoiceSpec kTargetChoices[17] = {
+    { int(macpad::Key::L2),       "L2 (Cover)" },
+    { int(macpad::Key::R2),       "R2 (Grenade)" },
+    { int(macpad::Key::L1),       "L1 (Melee / Aim)" },
+    { int(macpad::Key::R1),       "R1 (Fire)" },
+    { int(macpad::Key::L3),       "L3 (Sprint)" },
+    { int(macpad::Key::R3),       "R3 (Zoom / Melee)" },
+    { int(macpad::Key::Start),    "Start (Pause)" },
+    { int(macpad::Key::Select),   "Select (Objectives)" },
+    { int(macpad::Key::Cross),    "Cross × (Jump)" },
+    { int(macpad::Key::Circle),   "Circle ○ (Action)" },
+    { int(macpad::Key::Square),   "Square □ (Reload)" },
+    { int(macpad::Key::Triangle), "Triangle △ (Weapon)" },
+    { int(macpad::Key::Up),       "D-Pad Up" },
+    { int(macpad::Key::Down),     "D-Pad Down" },
+    { int(macpad::Key::Left),     "D-Pad Left" },
+    { int(macpad::Key::Right),    "D-Pad Right" },
+    { macpad::kPadButtonUnbound,  "Disabled" },
+};
+
+- (void)syncPopupsFromWorking {
+    for (NSPopUpButton* pop in self.popups) {
+        const NSInteger phys = pop.tag;
+        if (phys >= 0 && phys < macpad::kPadButtonCount) {
+            [pop selectItemWithTag:self.working.map[phys]];
+        }
+    }
+}
+
+- (NSPopUpButton*)makeTargetPopupForPhys:(int)phys frame:(NSRect)frame {
+    NSPopUpButton* pop = [[NSPopUpButton alloc] initWithFrame:frame pullsDown:NO];
+    pop.tag = phys;
+    pop.font = [NSFont systemFontOfSize:12];
+    for (const auto& opt : kTargetChoices) {
+        NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:opt.title]
+                                                      action:nil keyEquivalent:@""];
+        item.tag = opt.target;
+        [pop.menu addItem:item];
+    }
+    pop.target = self;
+    pop.action = @selector(onBindingChanged:);
+    return pop;
+}
+
+- (BOOL)runModalWithRemap:(macpad::PadRemap&)remap {
+    self.working = remap;
+    self.saved = NO;
+    self.popups = [NSMutableArray arrayWithCapacity:macpad::kPadButtonCount];
+
+    const CGFloat W = 688, H = 434;
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+        backing:NSBackingStoreBuffered defer:NO];
+    self.window.title = @"Customize Controller Buttons";
+    self.window.releasedWhenClosed = NO;
+    self.window.delegate = self;
+
+    NSView* root = self.window.contentView;
+
+    NSTextField* heading = [NSTextField labelWithString:@"Controller Button Remapping"];
+    heading.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    heading.frame = NSMakeRect(20, H - 38, W - 40, 20);
+    [root addSubview:heading];
+
+    NSTextField* sub = [NSTextField labelWithString:@"Map each physical button (DualSense, DualShock, Xbox, 8BitDo) to any PS3 DualShock 3 button."];
+    sub.font = [NSFont systemFontOfSize:11.5];
+    sub.textColor = NSColor.secondaryLabelColor;
+    sub.frame = NSMakeRect(20, H - 56, W - 40, 16);
+    [root addSubview:sub];
+
+    NSTextField* loadLbl = [NSTextField labelWithString:@"Load Preset:"];
+    loadLbl.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    loadLbl.frame = NSMakeRect(20, H - 88, 86, 20);
+    [root addSubview:loadLbl];
+
+    NSButton* pOrig = [NSButton buttonWithTitle:@"Original (PS3)" target:self action:@selector(onPresetOriginal:)];
+    pOrig.frame = NSMakeRect(108, H - 93, 120, 28);
+    [root addSubview:pOrig];
+
+    NSButton* pAlt2 = [NSButton buttonWithTitle:@"Modern FPS (Alt 2)" target:self action:@selector(onPresetModernAlt2:)];
+    pAlt2.frame = NSMakeRect(234, H - 93, 146, 28);
+    [root addSubview:pAlt2];
+
+    NSButton* pStd1 = [NSButton buttonWithTitle:@"Modern FPS (Std 1)" target:self action:@selector(onPresetModernStd1:)];
+    pStd1.frame = NSMakeRect(386, H - 93, 146, 28);
+    [root addSubview:pStd1];
+
+    NSBox* gridBox = [[NSBox alloc] initWithFrame:NSMakeRect(20, 60, W - 40, 272)];
+    gridBox.titlePosition = NSNoTitle;
+    [root addSubview:gridBox];
+    NSView* gc = gridBox.contentView;
+
+    for (int row = 0; row < 8; ++row) {
+        const CGFloat y = 228.0 - row * 31.0;
+
+        NSTextField* lLbl = [NSTextField labelWithString:[NSString stringWithUTF8String:kLeftRows[row].label]];
+        lLbl.alignment = NSTextAlignmentRight;
+        lLbl.font = [NSFont systemFontOfSize:12];
+        lLbl.frame = NSMakeRect(10, y + 3, 114, 18);
+        [gc addSubview:lLbl];
+
+        NSPopUpButton* lPop = [self makeTargetPopupForPhys:kLeftRows[row].phys frame:NSMakeRect(130, y, 184, 25)];
+        [gc addSubview:lPop];
+        [self.popups addObject:lPop];
+
+        NSTextField* rLbl = [NSTextField labelWithString:[NSString stringWithUTF8String:kRightRows[row].label]];
+        rLbl.alignment = NSTextAlignmentRight;
+        rLbl.font = [NSFont systemFontOfSize:12];
+        rLbl.frame = NSMakeRect(326, y + 3, 110, 18);
+        [gc addSubview:rLbl];
+
+        NSPopUpButton* rPop = [self makeTargetPopupForPhys:kRightRows[row].phys frame:NSMakeRect(442, y, 184, 25)];
+        [gc addSubview:rPop];
+        [self.popups addObject:rPop];
+    }
+
+    NSButton* resetBtn = [NSButton buttonWithTitle:@"Reset to Default" target:self action:@selector(onPresetOriginal:)];
+    resetBtn.frame = NSMakeRect(20, 16, 134, 30);
+    [root addSubview:resetBtn];
+
+    NSButton* cancelBtn = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(onCancel:)];
+    cancelBtn.keyEquivalent = @"\033";
+    cancelBtn.frame = NSMakeRect(W - 210, 16, 88, 30);
+    [root addSubview:cancelBtn];
+
+    NSButton* saveBtn = [NSButton buttonWithTitle:@"Save" target:self action:@selector(onSave:)];
+    saveBtn.keyEquivalent = @"\r";
+    saveBtn.bezelStyle = NSBezelStyleRounded;
+    saveBtn.frame = NSMakeRect(W - 114, 16, 94, 30);
+    [root addSubview:saveBtn];
+
+    [self syncPopupsFromWorking];
+    [self.window center];
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp runModalForWindow:self.window];
+
+    self.window.delegate = nil;
+    [self.window orderOut:nil];
+    [self.window close];
+
+    if (self.saved) {
+        remap = self.working;
+        return YES;
+    }
+    return NO;
+}
+
+- (void)onBindingChanged:(NSPopUpButton*)sender {
+    const NSInteger phys = sender.tag;
+    if (phys >= 0 && phys < macpad::kPadButtonCount && sender.selectedItem) {
+        macpad::PadRemap r = self.working;
+        r.map[phys] = uint8_t(sender.selectedItem.tag);
+        self.working = r;
+    }
+}
+
+- (void)onPresetOriginal:(id)sender {
+    self.working = macpad::pad_remap_preset(macpad::PadPreset::Original);
+    [self syncPopupsFromWorking];
+}
+
+- (void)onPresetModernAlt2:(id)sender {
+    self.working = macpad::pad_remap_preset(macpad::PadPreset::ModernTriggers);
+    [self syncPopupsFromWorking];
+}
+
+- (void)onPresetModernStd1:(id)sender {
+    self.working = macpad::pad_remap_preset(macpad::PadPreset::ModernStandard1);
+    [self syncPopupsFromWorking];
+}
+
+- (void)onSave:(id)sender {
+    self.saved = YES;
+    [NSApp stopModalWithCode:NSModalResponseOK];
+}
+
+- (void)onCancel:(id)sender {
+    self.saved = NO;
+    [NSApp stopModalWithCode:NSModalResponseCancel];
+}
+
+- (BOOL)windowShouldClose:(NSWindow*)sender {
+    [self onCancel:sender];
+    return NO;
+}
+
+@end
+
 // ---- Main Launcher Window ----
 @interface K2XLauncherController : NSObject <NSWindowDelegate, NSTextFieldDelegate>
 @property(strong) NSWindow* window;
@@ -293,6 +583,8 @@ NSString* stage_heading(MacBuildStage st) {
 @property(strong) NSPopUpButton* fpsPopup;
 @property(strong) NSButton* vsyncCheck;
 @property(strong) NSButton* perfCheck;
+@property(strong) NSPopUpButton* controllerPresetPopup;
+@property(strong) NSTextField* controllerHint;
 @property(strong) NSTextField* discField;
 @property(strong) NSTextField* discStatus;
 @property(strong) NSTextField* updateField;
@@ -305,7 +597,7 @@ NSString* stage_heading(MacBuildStage st) {
 @implementation K2XLauncherController
 
 - (void)buildUI {
-    const CGFloat W = 560, H = 486;
+    const CGFloat W = 560, H = 592;
     self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
         backing:NSBackingStoreBuffered defer:NO];
@@ -328,7 +620,7 @@ NSString* stage_heading(MacBuildStage st) {
     [root addSubview:subtitle];
 
     // ---- Video Options group ----
-    NSBox* videoBox = [[NSBox alloc] initWithFrame:NSMakeRect(20, 244, W - 40, 170)];
+    NSBox* videoBox = [[NSBox alloc] initWithFrame:NSMakeRect(20, 350, W - 40, 170)];
     videoBox.title = @"Video Options";
     videoBox.titleFont = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
     [root addSubview:videoBox];
@@ -387,6 +679,41 @@ NSString* stage_heading(MacBuildStage st) {
     fmvNote.textColor = NSColor.secondaryLabelColor;
     fmvNote.frame = NSMakeRect(165, 2, 330, 15);
     [vc addSubview:fmvNote];
+
+    // ---- Controller group ----
+    NSBox* controllerBox = [[NSBox alloc] initWithFrame:NSMakeRect(20, 244, W - 40, 94)];
+    controllerBox.title = @"Controller";
+    controllerBox.titleFont = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    [root addSubview:controllerBox];
+    NSView* cc = controllerBox.contentView;
+
+    NSTextField* layoutLabel = [NSTextField labelWithString:@"Button Layout:"];
+    layoutLabel.alignment = NSTextAlignmentRight;
+    layoutLabel.frame = NSMakeRect(12, 42, 145, 20);
+    [cc addSubview:layoutLabel];
+
+    self.controllerPresetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(165, 38, 234, 26) pullsDown:NO];
+    [self.controllerPresetPopup addItemsWithTitles:@[
+        @"Original (PS3 Default)",
+        @"Modern FPS (Alternate 2)",
+        @"Modern FPS (Standard 1)",
+        @"Custom"
+    ]];
+    self.controllerPresetPopup.target = self;
+    self.controllerPresetPopup.action = @selector(onControllerPresetChanged:);
+    [cc addSubview:self.controllerPresetPopup];
+
+    NSButton* customizeBtn = [NSButton buttonWithTitle:@"Customize…" target:self action:@selector(onCustomizeButtons:)];
+    customizeBtn.frame = NSMakeRect(405, 37, 100, 28);
+    [cc addSubview:customizeBtn];
+
+    self.controllerHint = [NSTextField wrappingLabelWithString:@""];
+    self.controllerHint.font = [NSFont systemFontOfSize:10.5];
+    self.controllerHint.textColor = NSColor.secondaryLabelColor;
+    self.controllerHint.maximumNumberOfLines = 2;
+    self.controllerHint.frame = NSMakeRect(165, 5, 340, 28);
+    [cc addSubview:self.controllerHint];
+    [self refreshControllerUI];
 
     // ---- Game group ----
     NSBox* gameBox = [[NSBox alloc] initWithFrame:NSMakeRect(20, 66, W - 40, 166)];
@@ -555,6 +882,37 @@ NSString* stage_heading(MacBuildStage st) {
         self.launchBtn.title = @"Launch";
         self.rebuildBtn.enabled = NO;
     }
+}
+
+- (void)refreshControllerUI {
+    const auto preset = macpad::pad_remap_detect_preset(self.choice->pad_remap);
+    NSInteger idx = 0;
+    if (preset == macpad::PadPreset::ModernTriggers) idx = 1;
+    else if (preset == macpad::PadPreset::ModernStandard1) idx = 2;
+    else if (preset == macpad::PadPreset::Custom) idx = 3;
+    [self.controllerPresetPopup selectItemAtIndex:idx];
+    self.controllerHint.stringValue = describe_pad_remap(self.choice->pad_remap);
+}
+
+- (void)onControllerPresetChanged:(id)sender {
+    const NSInteger idx = self.controllerPresetPopup.indexOfSelectedItem;
+    if (idx == 0) {
+        self.choice->pad_remap = macpad::pad_remap_preset(macpad::PadPreset::Original);
+    } else if (idx == 1) {
+        self.choice->pad_remap = macpad::pad_remap_preset(macpad::PadPreset::ModernTriggers);
+    } else if (idx == 2) {
+        self.choice->pad_remap = macpad::pad_remap_preset(macpad::PadPreset::ModernStandard1);
+    } else if (idx == 3) {
+        [self onCustomizeButtons:sender];
+        return;
+    }
+    [self refreshControllerUI];
+}
+
+- (void)onCustomizeButtons:(id)sender {
+    K2XRemapSheetController* sheet = [K2XRemapSheetController new];
+    [sheet runModalWithRemap:self.choice->pad_remap];
+    [self refreshControllerUI];
 }
 
 - (void)controlTextDidChange:(NSNotification*)note {

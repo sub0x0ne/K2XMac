@@ -1,0 +1,79 @@
+#version 450
+// The post effects above the console's size (POST RESOLUTION), on images. The formulas are post.comp's; what is different is the work (docs/POST.md, "On images"):
+// pictures are read where the RSX drew them and the results are written into the textures its last draw reads, blurred pictures are no finer than their blur, and motion blur, depth of field and the
+// bloom over them are one pass. T times the console's size: the blurred pictures; S times: the picture itself.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const int OP = 0;
+const int BLUR = 0, BLUR_ALPHA = 1, FUZZY = 2, CAPTURE = 3, UP_ADD = 4, INTEGRATE = 5, LENS_IN = 6, LENS = 7, ADD = 8, GRAIN = 9, FAR_SOURCE = 10, FAR_BLUR = 11, FINAL = 12;
+layout(set = 0, binding = 0) uniform sampler2D A;
+layout(set = 0, binding = 1) uniform sampler2D B;
+layout(set = 0, binding = 2) uniform sampler2D C;
+layout(set = 0, binding = 3) uniform sampler2D D;
+layout(set = 0, binding = 4) uniform sampler2D E;
+layout(set = 0, binding = 5, rgba8) uniform writeonly image2D narrow; // 0 to 255, whole numbers as on the console
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D wide; // 0 to 4095.9, the console's 12.4 fixed point
+layout(std430, set = 0, binding = 7) readonly buffer P { vec4 v[]; } par;
+layout(push_constant) uniform K { int w, h, n, at; float a, b, c, d; int flags, F; float rx, ry; };
+#define PAR(k) par.v[(k) >> 2][(k) & 3]
+const vec3 LUM = vec3(0.299999982, 0.589999974, 0.109999999);
+void put(ivec2 p, vec4 v) { imageStore(narrow, p, floor(clamp(v, 0.0, 255.0) + 0.002) / 255.0); }
+vec4 fixed4(vec4 v) { return floor(clamp(v, 0.0, 4095.9) * 16.0 + 0.02) / 16.0; } // the console rounds down at every step; without that the glow comes out half a step of 255 brighter
+vec4 texel(sampler2D t, ivec2 p) { return texelFetch(t, clamp(p, ivec2(0), textureSize(t, 0) - 1), 0); }
+float curve(int at, float d) { int i = int(d); return mix(PAR(at + i), PAR(at + min(i + 1, 127)), d - float(i)); }
+float depth_of(vec4 t) { if ((flags & 8) != 0) return t.r; /* drawn as a 32-bit float (some missions), not as four bytes */ uvec4 b = uvec4(t * 255.0 + 0.5); return uintBitsToFloat(b.a << 24 | b.r << 16 | b.g << 8 | b.b); }
+float weight(float alpha) { return 1.0 + alpha * 15.9375; } // alpha says how much brighter than white a pixel is
+
+void main() {
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy); if (p.x >= w || p.y >= h) return; vec2 size = vec2(w, h), uv = (vec2(p) + 0.5) / size;
+  if (OP == BLUR) { // par[at + k]: {place, weight} of each sample, in pixels of this picture along (a, b); flags 1: wide. Reading a picture twice as large this way halves it too: a sample lies between four of its pixels
+    vec4 s = vec4(0); uv *= vec2(rx, ry); /* the part of A that is read */ for (int k = 0; k < n; k++) { vec4 g = par.v[at + k]; s += textureLod(A, uv + vec2(a, b) * g.x, 0.0) * g.y; }
+    if ((flags & 1) != 0) imageStore(wide, p, fixed4(s)); else put(p, min(floor(s * 255.0 * c + 0.002), vec4(255)) * d); // c: gain, d: strength of the result
+  } else if (OP == BLUR_ALPHA) { // the outer ones of alpha count up to twice (g.z)
+    vec4 s = vec4(0); for (int k = 0; k < n; k++) { vec4 g = par.v[at + k]; s += textureLod(A, uv + vec2(a, b) * g.x, 0.0) * g.yyyz; } put(p, s * 255.0);
+  } else if (OP == FUZZY) { // depth -> how far out of focus. n x n pixels of the depth for each
+    float s = 0.0; for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) s += floor(clamp(a * depth_of(texel(A, p * n + ivec2(x, y))) + b, 0.0, 1.0) * c * 255.0); put(p, vec4(0, 0, 0, s / float(n * n)));
+  } else if (OP == CAPTURE) { // what shines: brightness, over-brightness and a curve over the depth. A: the picture, 2n x 2n pixels, B: the depth, n x n
+    vec4 s = vec4(0); vec2 one = 1.0 / vec2(textureSize(A, 0));
+    for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) { ivec2 q = p * n + ivec2(x, y); vec4 t = textureLod(A, vec2(q * 2 + 1) * one, 0.0); float z = clamp(depth_of(texel(B, q)) * 127.0 - 0.5, 0.0, 127.0);
+      float k = clamp(t.a * 4.0 + clamp(dot(t.rgb, LUM) * a + b, 0.0, 1.0), 0.0, 1.0) * curve(at, z); s += vec4(t.rgb, 1.0) * k; }
+    imageStore(wide, p, fixed4(s * (255.0 / float(n * n))));
+  } else if (OP == UP_ADD) { // a level of the glow with its strength (par[at]), and the sum of the smaller ones, half as large, on top (par[n])
+    imageStore(wide, p, fixed4(fixed4(texelFetch(A, p, 0) * par.v[at]) + fixed4(textureLod(B, (vec2(p) + 0.5) * 0.5 / vec2(textureSize(B, 0)), 0.0) * par.v[n])));
+  } else if (OP == INTEGRATE) { // the same for the largest level, and back to 8 bits; a: the strength of the whole
+    vec4 s = fixed4(texelFetch(A, p, 0) * par.v[at]) + fixed4(textureLod(B, (vec2(p) + 0.5) * 0.5 / vec2(textureSize(B, 0)), 0.0) * par.v[n]); vec3 t = min(floor(s.rgb + 0.01) * a, vec3(1.0)); put(p, vec4(t, dot(t, LUM)) * 255.0);
+  } else if (OP == LENS_IN) { // half as large, dark towards the edge
+    vec2 q = uv * 2.0 - 1.0 / size - 1.0; float d2 = dot(q, q); d2 *= d2; put(p, vec4(floor(textureLod(A, uv, 0.0).rgb * 255.0 + 0.5) * clamp(1.0 - d2 * d2, 0.0, 1.0), 0));
+  } else if (OP == LENS) { // eight reflections of the picture, scaled about its middle
+    const vec3 TINT[8] = { vec3(21, 9, 27), vec3(16, 12, 30), vec3(12, 16, 24), vec3(24, 21, 21), vec3(30, 21, 12), vec3(30, 9, 6), vec3(30, 18, 9), vec3(30, 9, 6) };
+    const float AT[8] = { -0.238095239, -0.277777761, -0.384615391, -0.555555522, -0.714285672, -0.769230783, 2.5, 1.25 };
+    vec3 s = vec3(0); for (int k = 0; k < 8; k++) s += textureLod(A, (uv - 0.5) * 2.0 * AT[k] + 0.5, 0.0).rgb * TINT[k]; put(p, vec4(s * (255.0 / 256.0), 0));
+  } else if (OP == ADD) { // flags 1: A counts, 2: B counts
+    vec4 s = vec4(0); if ((flags & 1) != 0) s += texelFetch(A, p, 0) * 255.0; if ((flags & 2) != 0) s += textureLod(B, uv, 0.0) * 255.0; put(p, s);
+  } else if (OP == GRAIN) { // how strong the grain is, by brightness: the mean of 2n x 2n samples between four pixels each; flags 1: FILM GRAIN off, 2: LENS REFLECTIONS off
+    vec3 s = vec3(0); vec2 one = 1.0 / vec2(textureSize(A, 0)); if ((flags & 1) == 0) for (int y = 0; y < n; y++) for (int x = 0; x < n; x++) s += textureLod(A, vec2((p * n + ivec2(x, y)) * 2 + 1) * one, 0.0).rgb;
+    float l = dot(s / float(n * n), LUM), g = min(curve(at, clamp(l * 127.0 - 0.5, 0.0, 127.0)) * 2.0, 255.0); put(p, vec4((flags & 2) != 0 ? vec3(0) : texelFetch(B, p, 0).rgb * 255.0, (flags & 1) != 0 ? 0.0 : g));
+  } else if (OP == FAR_SOURCE) { // the mean of F x F pixels as the disc weighs them, times that weight. B: how far out of focus
+    float g = textureLod(B, uv, 0.0).a; if (g < 0.5 / 255.0) { imageStore(wide, p, vec4(0)); return; }
+    vec4 s = vec4(0); for (int y = 0; y < F; y++) for (int x = 0; x < F; x++) { vec4 t = texel(A, p * F + ivec2(x, y)); s += vec4(t.rgb, 1.0) * weight(t.a); } imageStore(wide, p, s * g);
+  } else if (OP == FAR_BLUR) { // the disc on that picture; alpha says whether there is one. a: pixels between two points of the console's grid, at the largest
+    float reach = textureLod(B, uv, 0.0).a * a; if (reach * float(F) < 1.4) { imageStore(narrow, p, vec4(0)); return; }
+    int m = reach > 1.6 ? 2 : 1, e = 3 * m + m / 2; float lim = 3.3 * float(m); vec4 s = vec4(0); vec2 one = vec2(rx, ry) * reach / float(m) / size;
+    for (int y = -e; y <= e; y++) for (int x = -e; x <= e; x++) if (float(x * x + y * y) <= lim * lim) s += textureLod(A, uv + vec2(x, y) * one, 0.0);
+    imageStore(narrow, p, s.a > 0.001 ? vec4(s.rgb / s.a, 1.0) : vec4(0));
+  } else if (OP == FINAL) { // A: the picture, B: velocity, C: how far out of focus, D: large discs, E: bloom and reflections. flags 1: motion blur, 2: depth of field, 4: E
+    vec4 o = vec4(0); // what is laid over the picture: colour times alpha, alpha
+    if ((flags & 1) != 0) { // samples along the velocity, as many as it covers pixels
+      vec3 v = floor(textureLod(B, uv, 0.0).arg * 255.0 + 0.02);
+      if (v.x > 0.0) { vec2 reach = (v.yz - 128.0) * vec2(a, b); int m = clamp(int(ceil(length(reach) * 2.0)) + 1, 1, n); vec4 s = vec4(0);
+        for (int k = 0; k < m; k++) { vec4 t = texel(A, ivec2(floor(vec2(p) + reach * (m > 1 ? float(2 * k + 1 - m) / float(m - 1) : 0.0) + 0.5))); s += vec4(t.rgb, 1.0) * weight(t.a); }
+        o = floor(vec4(min(s.rgb / s.a * 255.0 + 0.002, vec3(255)) * (v.x + 1.0) / 256.0, v.x)); } }
+    if ((flags & 2) != 0) { // up to 37 samples in a disc whose size is how far out of focus the pixel is
+      float fz = floor(textureLod(C, uv, 0.0).a * 255.0 + 0.02); if (fz > 0.0) {
+        float reach = fz * c, t = min(fz * (1.00392163 / 16.0), 1.0); vec4 s = vec4(0);
+        if (reach >= 2.0) { s = textureLod(D, uv, 0.0); if (s.a > 0.01) s.rgb /= s.a; else s.a = 0.0; }
+        if (s.a == 0.0) { for (int y = -3; y <= 3; y++) for (int x = -3; x <= 3; x++) { if (x * x + y * y > 10) continue; ivec2 q = ivec2(floor(vec2(p) + vec2(x, y) * vec2(rx, ry) * reach + 0.5)); vec4 k = texel(A, q); s += vec4(k.rgb, 1.0) * weight(k.a) * textureLod(C, (vec2(q) + 0.5) / size, 0.0).a; } s.rgb /= max(s.a, 1e-4); }
+        o = floor(min(o * (1.0 - t) + vec4(min(s.rgb, vec3(1.0)) * 255.0, 255.0) * t + 0.002, vec4(255))); } }
+    if ((flags & 4) != 0) { vec4 g = floor(textureLod(E, uv, 0.0) * 255.0 + 0.02); o = min(floor(o * (256.0 - g.a) / 256.0) + g, vec4(255)); }
+    imageStore(narrow, p, o / 255.0);
+  }
+}

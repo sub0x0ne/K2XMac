@@ -323,6 +323,13 @@ bool surface_copy(Surface* s, u32 sx, u32 sy, u32 sw, u32 sh, Surface* d, u32 dx
     blit(t, fine(s, sx, sy, sw, sh), d->native, fine(d, dx, dy, dw, dh), linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST); surface_written(d); return true;
 }
 
+Image* surface_own_image(u32 ea, u32 w, u32 h, u32 scale) {
+    if (!surface_to_buffer(ea, w * 4, h, VK_NULL_HANDLE, 0, scale, true)) return nullptr;
+    Surface* s = surface_find(ea, w * 4 * h);
+    if (!s || s->w != w || s->h != h || scale < 2) return nullptr;
+    s->used = cur->id;
+    return s->native;
+}
 bool surface_to_buffer(u32 ea, u32 pitch, u32 h, VkBuffer b, VkDeviceSize at, u32 scale, bool ask) {
     Surface* s = surface_find(ea, pitch * h); if (!s || (!s->owned && !post_check) || !s->lost.empty() || s->bpp != 4 || s->zfmt || s->swizzled || s->pitch != pitch || s->w * s->ax * 4 != pitch || s->h * s->ay < h) return false;
     if (scale > 1) { // drawn at that size already
