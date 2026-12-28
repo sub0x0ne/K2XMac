@@ -8,6 +8,9 @@
 #include "rsx_backend.h"
 #ifdef KZ_HEADLESS
 #include <chrono>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
 #ifdef KZ_UPSTREAM_GPU
 #include "port_settings.h"
 #include "display_sync.h"
@@ -120,12 +123,27 @@ static int game_fps() {
 // input_soon() waits right before the camera reads input until just before that blank minus the 95th-percentile
 // camera->flip work time and an adaptive safety margin. UNCAPPED, FMV playback, and KZ_JIT=0 skip the wait.
 static std::atomic<u64> game_flip_n{ 0 }; static std::mutex jit_lock;
-static double last_game_flip = 0, last_release = 0, period = 0, camera_at = 0, margin = .6, work[30];
+static double last_game_flip = 0, last_release = 0, period = 0, flip_gap = 0, camera_at = 0, margin = .6, work[30];
 static u32 works, lates, jit_frames;
+#ifdef __APPLE__
+static void mac_wait_ns(u64 delta_ns) {
+    if (!delta_ns) return;
+    static const double ticks_per_ns = [] {
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        return (tb.numer && tb.denom) ? double(tb.denom) / double(tb.numer) : 1.0;
+    }();
+    mach_wait_until(mach_absolute_time() + u64(double(delta_ns) * ticks_per_ns));
+}
+#endif
 static double mono_ms() {
+#ifdef __APPLE__
+    return gcm_time_ns() * 1e-6;
+#else
     using Clock = std::chrono::steady_clock;
     static const auto t0 = Clock::now();
     return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+#endif
 }
 static bool jit_on() {
     static const bool off = [] { const char* e = getenv("KZ_JIT"); return e && *e == '0'; }();
@@ -154,6 +172,10 @@ static void jit_blank() {
 static void jit_game_flip() {
     std::lock_guard g(jit_lock);
     const double now = mono_ms();
+    if (last_game_flip > 0) {
+        const double gap = now - last_game_flip;
+        if (gap > 3 && gap < 100) flip_gap = flip_gap > 0 ? flip_gap * .8 + gap * .2 : gap;
+    }
     last_game_flip = now;
     game_flip_n.fetch_add(1, std::memory_order_relaxed);
     if (camera_at > 0 && now - camera_at < 30) work[works++ % 30] = now - camera_at;
@@ -172,19 +194,29 @@ void input_soon() {
             const u32 m = std::min<u32>(works, 30);
             std::copy(work, work + m, w);
             std::sort(w, w + m);
-            const double need = w[m * 95 / 100] + margin;
+            const double cpu_need = w[m * 95 / 100];
+            const double gpu_ms = gcm_gpu_frame_us.load(std::memory_order_relaxed) * 1e-3;
+            // Include GPU frame time so GPU-bound scenes (e.g. 1080p on Apple Silicon) don't
+            // delay frame submission right up against VSync and miss the refresh.
+            const double need = cpu_need + gpu_ms + margin;
+            const bool behind = flip_gap > period * 1.12;
             double blank = last_release + period;
             while (blank < now) blank += period;
-            if (blank - need > now + .2 && blank - need - now < period * .8) until = blank - need;
+            if (!behind && need < period * .85 && blank - need > now + .2 && blank - need - now < period * .8)
+                until = blank - need;
         }
     }
     if (until > 0) {
         const double d = until - mono_ms();
         timeline("input wait", (u32)(d * 1000));
+#ifdef __APPLE__
+        if (d > .15) mac_wait_ns(u64((d - .1) * 1000000.0));
+#else
         if (d > .8) {
             const auto sleep_ns = std::chrono::nanoseconds(s64((d - .45) * 1000000.0));
             std::this_thread::sleep_for(sleep_ns);
         }
+#endif
         while (mono_ms() < until) _mm_pause();
         if (jit_log()) kz_log("jit: input %.2f ms later", d);
     }
@@ -232,35 +264,63 @@ static void vblank_main() {
 #elif defined(KZ_HEADLESS)
     pthread_setname_np("vertical blank");
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    using Clock = std::chrono::steady_clock;
-    auto next = Clock::now();
+    static const bool follow = [] { const char* e = getenv("KZ_DISPLAY_SYNC"); return e ? *e != '0' : !getenv("KZ_NO_WINDOW"); }();
+    u64 next_ns = gcm_time_ns();
     int told_fps = -999;
+    bool following = false;
     for (;;) {
         const int fps = game_fps();
         const bool uncapped = fps == -1;
-        const double hz = !uncapped ? display_hz() : 0.0;
+        bool sync = false;
+        const double hz = follow && !uncapped ? display_follow(&sync) : 0.0;
         const double want = uncapped ? 1000.0 : fps == 0 ? (hz > 1.0 ? hz : 60.0) : fps < 0 ? (hz > 1.0 ? hz / 2.0 : 30.0) : fps == 45 ? 90.0 : fps <= 60 ? 60.0 : double(fps);
         if (fps != told_fps) {
             told_fps = fps;
             kz_log("vblank: target %d fps (%.2f Hz blanks)", fps, fps <= 0 ? want : want * 1000.0 / 1001.0);
         }
-        const double step_ns = fps <= 0 ? (1e9 / want) : (1001000000.0 / want);
-        next += std::chrono::nanoseconds(static_cast<long long>(std::llround(step_ns)));
-        const auto now = Clock::now();
-        if (next > now) {
-            if (uncapped) {
-                std::this_thread::sleep_until(next);
-            } else {
-                const auto spin = std::chrono::microseconds(500);
-                if (next - now > spin) std::this_thread::sleep_until(next - spin);
-                while (Clock::now() < next) {
-#if defined(__aarch64__)
-                    asm volatile("yield");
-#endif
-                }
+        int every = 0;
+        if (sync && hz > 1.0) {
+            const double q = hz / want;
+            const int r = (int)std::lround(q);
+            if (r >= 1 && std::fabs(q - r) < 0.006 * r) every = r;
+        }
+        if (every) {
+            bool ok = true;
+            for (int i = 0; i < every && ok; i++) ok = display_wait();
+            if (ok) {
+                if (!following) kz_log("display: frames follow the monitor, one engine blank every %d refreshes", every);
+                following = true;
+                next_ns = gcm_time_ns();
+                vblanks++; vblanks.notify_all(); notify_interrupt();
+                continue;
             }
-        } else if (now - next > std::chrono::milliseconds(250)) {
-            next = now;
+        }
+        if (following) kz_log("display: frames keep to a timer at %.2f Hz", fps <= 0 ? want : want * 1000.0 / 1001.0);
+        following = false;
+        const double step_ns = fps <= 0 ? (1e9 / want) : (1001000000.0 / want);
+        next_ns += static_cast<u64>(std::llround(step_ns));
+        const u64 now_ns = gcm_time_ns();
+        if (next_ns > now_ns) {
+            const u64 rem = next_ns - now_ns;
+#ifdef __APPLE__
+            if (uncapped) {
+                mac_wait_ns(rem);
+            } else {
+                constexpr u64 spin_ns = 50000ull; // 50 us final spin after mach_wait_until
+                if (rem > spin_ns) mac_wait_ns(rem - spin_ns);
+                while (gcm_time_ns() < next_ns) _mm_pause();
+            }
+#else
+            if (uncapped) {
+                std::this_thread::sleep_for(std::chrono::nanoseconds(rem));
+            } else {
+                constexpr u64 spin_ns = 500000ull;
+                if (rem > spin_ns) std::this_thread::sleep_for(std::chrono::nanoseconds(rem - spin_ns));
+                while (gcm_time_ns() < next_ns) _mm_pause();
+            }
+#endif
+        } else if (now_ns - next_ns > 250000000ull) {
+            next_ns = now_ns;
         }
         vblanks++; vblanks.notify_all(); notify_interrupt();
     }
@@ -335,9 +395,21 @@ static void idle_tick() { rsx_tick(RSX_IDLE); immediate(); }
 static void user_signal(u32 v) { timeline("user signal", v); { std::lock_guard g(intr_lock); pending_user.push_back(v); } notify_interrupt(); }
 // The queue waits for SPU jobs several times per frame, and the frame waits for the queue: with processors to spare it stays awake for a few milliseconds.
 static void queue_pause(u32 n, u64& since) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (n <= 1) since = gcm_time_ns();
+    const u64 elapsed = gcm_time_ns() - since;
+    // ARM64 yield is ~1 cycle (not ~30 ns like x86 pause), so gate by wall time instead of
+    // iteration count. Avoid dropping into a 400 us sleep on 8-10 core Macs (e.g. MacBook Air).
+    if (elapsed < 50000ull) { for (int i = 0; i < 16; i++) _mm_pause(); return; }
+    static const bool many_pcores = pcore_count() >= 8;
+    if (many_pcores && elapsed < 6000000ull) { for (int i = 0; i < 32; i++) _mm_pause(); return; }
+    if (cpu_count() >= 8 && elapsed < 1500000ull) { std::this_thread::yield(); return; }
+    sleep_us(150);
+#else
     static const bool spare = cpu_count() >= 12; if (n < 4000) { _mm_pause(); if (n == 1) since = gcm_time_ns(); return; }
     if (spare && gcm_time_ns() - since < 6000000) { for (int i = 0; i < 32; i++) _mm_pause(); return; }
     if (n < 8000) std::this_thread::yield(); else sleep_us(400);
+#endif
 }
 static void poll_aside(); static void aside_stats();
 static void method(u32 m, u32 v) {

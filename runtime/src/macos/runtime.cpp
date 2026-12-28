@@ -11,7 +11,9 @@
 #include <map>
 #include <mutex>
 #include <pthread.h>
+#include <sys/sysctl.h>
 #include <thread>
+#include <time.h>
 #include <vector>
 
 unsigned cpu_count() {
@@ -19,9 +21,18 @@ unsigned cpu_count() {
     const auto* limit = std::getenv("KZ_CPUS");
     return limit ? std::min(n, unsigned(std::max(1, std::atoi(limit)))) : n;
 }
+unsigned pcore_count() {
+    static const unsigned p = [] {
+        u32 n = 0;
+        size_t sz = sizeof(n);
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &sz, nullptr, 0) == 0 && n > 0)
+            return unsigned(n);
+        return cpu_count();
+    }();
+    return std::min(p, cpu_count());
+}
 u64 gcm_time_ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 void timeline(const char* what, u32 a, u32 b) {
     static const bool enabled = std::getenv("KZ_TIMELINE") != nullptr;
@@ -56,13 +67,23 @@ void kz_exception_resume(PPUContext& c, u32 pc) { kz_fatal(&c, "guest exception 
 
 namespace {
 using Steady = std::chrono::steady_clock;
-std::mutex clock_mutex;
-Steady::time_point origin = Steady::now(), paused_at;
-bool paused;
+inline u64 raw_ns() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+std::mutex clock_mutex; // writer-only lock for kz_clock_stop()
+std::atomic<u32> clock_seq{0};
+std::atomic<u64> clock_origin{raw_ns()};
+std::atomic<u64> clock_frozen_ns{0};
+std::atomic<bool> clock_paused{false};
 u64 guest_ns() {
-    std::lock_guard guard(clock_mutex);
-    auto elapsed = (paused ? paused_at : Steady::now()) - origin;
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    for (;;) {
+        const u32 s0 = clock_seq.load(std::memory_order_acquire);
+        if (s0 & 1) { std::this_thread::yield(); continue; }
+        const bool p = clock_paused.load(std::memory_order_relaxed);
+        const u64 val = p ? clock_frozen_ns.load(std::memory_order_relaxed)
+                          : clock_origin.load(std::memory_order_relaxed);
+        const u64 res = p ? val : [&] { const u64 now = raw_ns(); return now >= val ? now - val : 0; }();
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (clock_seq.load(std::memory_order_relaxed) == s0) return res;
+    }
 }
 std::atomic<bool> frozen;
 void gate() {
@@ -72,7 +93,10 @@ void* run_guest(void* arg) {
     auto* t = static_cast<GuestThread*>(arg);
     tl_thread = t;
     if (!t->name.empty()) pthread_setname_np(t->name.c_str());
-    if (t->name == "main") thread_critical();
+    // On PS3, lower priority number = higher priority (main is 1001; gcm interrupts is 1;
+    // audio/mixer threads also run above main). Give main and higher-priority guest threads
+    // interactive QoS so audio/interrupt threads are never starved behind worker threads.
+    if (t->name == "main" || t->prio.load(std::memory_order_relaxed) < 1001) thread_critical();
     _mm_setcsr(0x1f80);
     guest_call(t->ctx, t->opd);
     t->exit_code = t->ctx.r[3];
@@ -83,11 +107,20 @@ void* run_guest(void* arg) {
 
 void kz_clock_stop(bool stop) {
     std::lock_guard guard(clock_mutex);
-    if (stop == paused) return;
-    const auto now = Steady::now();
-    if (stop) paused_at = now;
-    else origin += now - paused_at;
-    paused = stop;
+    if (stop == clock_paused.load(std::memory_order_relaxed)) return;
+    const u32 s = clock_seq.load(std::memory_order_relaxed);
+    clock_seq.store(s + 1, std::memory_order_seq_cst);
+    const u64 now = raw_ns();
+    if (stop) {
+        const u64 orig = clock_origin.load(std::memory_order_relaxed);
+        clock_frozen_ns.store(now >= orig ? now - orig : 0, std::memory_order_relaxed);
+        clock_paused.store(true, std::memory_order_relaxed);
+    } else {
+        const u64 frozen = clock_frozen_ns.load(std::memory_order_relaxed);
+        clock_origin.store(now - frozen, std::memory_order_relaxed);
+        clock_paused.store(false, std::memory_order_relaxed);
+    }
+    clock_seq.store(s + 2, std::memory_order_release);
 }
 u64 kz_guest_us() { return guest_ns() / 1000; }
 u64 kz_timebase() {

@@ -8,6 +8,9 @@
 #include "runtime.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
 #include <pthread.h>
 #include <algorithm>
 #include <atomic>
@@ -154,6 +157,7 @@ struct PcmRing {
     std::atomic<u64> wpos{0};
     std::atomic<u64> underruns{0};
     std::atomic<u32> last_cb_frames{512};
+    std::atomic<u32> peak_cb_frames{512};
 
     void init(int channels) {
         ch = channels;
@@ -161,6 +165,8 @@ struct PcmRing {
         rpos.store(0, std::memory_order_relaxed);
         wpos.store(0, std::memory_order_relaxed);
         underruns.store(0, std::memory_order_relaxed);
+        last_cb_frames.store(512, std::memory_order_relaxed);
+        peak_cb_frames.store(512, std::memory_order_relaxed);
     }
     u32 buffered() const {
         const u64 w = wpos.load(std::memory_order_acquire);
@@ -184,8 +190,10 @@ struct PcmRing {
         wpos.store(w + frames, std::memory_order_release);
         return true;
     }
-    void read_rt(float* dst, u32 frames) {
+    u32 read_rt(float* dst, u32 frames) {
         last_cb_frames.store(frames, std::memory_order_relaxed);
+        u32 prev = peak_cb_frames.load(std::memory_order_relaxed);
+        while (frames > prev && !peak_cb_frames.compare_exchange_weak(prev, frames, std::memory_order_relaxed)) {}
         const u64 r = rpos.load(std::memory_order_relaxed);
         const u64 w = wpos.load(std::memory_order_acquire);
         const u64 avail = w > r ? w - r : 0;
@@ -202,6 +210,7 @@ struct PcmRing {
             std::memset(dst + size_t(take) * ch, 0, size_t(frames - take) * ch * sizeof(float));
             underruns.fetch_add(1, std::memory_order_relaxed);
         }
+        return take;
     }
 };
 
@@ -218,12 +227,12 @@ struct CoreAudioDevice {
         auto* self = static_cast<CoreAudioDevice*>(ref);
         if (!io || io->mNumberBuffers == 0 || !io->mBuffers[0].mData) return noErr;
         auto* out = static_cast<float*>(io->mBuffers[0].mData);
-        const u64 before = self->ring.underruns.load(std::memory_order_relaxed);
-        self->ring.read_rt(out, frames);
-        if (self->ring.underruns.load(std::memory_order_relaxed) != before && flags &&
-            self->ring.buffered() == 0) {
-            // Only flag silence when the entire callback was empty; partial fills still carry audio.
-        }
+        const u32 bytes_per_frame = u32(self->ch) * sizeof(float);
+        const u32 cap_frames = bytes_per_frame ? io->mBuffers[0].mDataByteSize / bytes_per_frame : 0;
+        const u32 n = std::min<u32>(frames, cap_frames);
+        const u32 take = self->ring.read_rt(out, n);
+        if (take == 0 && flags)
+            *flags |= kAudioUnitRenderAction_OutputIsSilence;
         return noErr;
     }
 
@@ -258,6 +267,11 @@ struct CoreAudioDevice {
             if (!try_format(2)) { close(); return false; }
         }
         ring.init(ch);
+        // Allow CoreAudio / AUHAL sample-rate conversion (e.g. 44.1 kHz / Bluetooth outputs) to
+        // request larger slices without failing initialization or truncating buffers.
+        UInt32 max_frames = 4096;
+        AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice,
+                             kAudioUnitScope_Global, 0, &max_frames, sizeof(max_frames));
         AURenderCallbackStruct cb{ render_cb, this };
         if (AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback,
                                  kAudioUnitScope_Input, 0, &cb, sizeof(cb)) != noErr ||
@@ -321,9 +335,58 @@ Sink& sink() {
     return instance;
 }
 
+struct MachClock {
+    double ns_per_tick = 1.0;
+    double ticks_per_s = 1e9;
+    MachClock() {
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        if (tb.numer && tb.denom) {
+            ns_per_tick = double(tb.numer) / double(tb.denom);
+            ticks_per_s = 1e9 / ns_per_tick;
+        }
+    }
+};
+
+const MachClock& mach_clock() {
+    static const MachClock c;
+    return c;
+}
+
 double now_s() {
-    using Clock = std::chrono::steady_clock;
-    return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+    return double(mach_absolute_time()) * mach_clock().ns_per_tick * 1e-9;
+}
+
+void sleep_until_s(double target_s) {
+    const auto& mc = mach_clock();
+    const uint64_t now_ticks = mach_absolute_time();
+    const double wait = target_s - double(now_ticks) * mc.ns_per_tick * 1e-9;
+    if (wait <= 0.0) return;
+    // Cap each wait so audio_out_stop() exits promptly while still avoiding timer coalescing.
+    const double capped = std::min(wait, 0.05);
+    mach_wait_until(now_ticks + uint64_t(capped * mc.ticks_per_s));
+}
+
+bool promote_audio_realtime() {
+    const auto& mc = mach_clock();
+    const double ticks_per_ns = 1.0 / mc.ns_per_tick;
+    // 256 frames @ 48 kHz = 5.333 ms nominal period. Request macOS real-time scheduling so
+    // the producer thread is exempt from timer coalescing and CPU starvation under heavy load.
+    thread_time_constraint_policy_data_t policy{};
+    policy.period = uint32_t(5333333.0 * ticks_per_ns);
+    policy.computation = uint32_t(1000000.0 * ticks_per_ns);
+    policy.constraint = uint32_t(2500000.0 * ticks_per_ns);
+    policy.preemptible = 1;
+    return thread_policy_set(
+        mach_thread_self(),
+        THREAD_TIME_CONSTRAINT_POLICY,
+        reinterpret_cast<thread_policy_t>(&policy),
+        THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
+}
+
+OSStatus default_device_listener(AudioObjectID, UInt32, const AudioObjectPropertyAddress*, void* client) {
+    static_cast<std::atomic<bool>*>(client)->store(true, std::memory_order_release);
+    return noErr;
 }
 } // namespace
 
@@ -358,6 +421,7 @@ void audio_out_start(std::function<void(float*, double)> render) {
     s.worker = std::thread([&s, render = std::move(render)] {
         pthread_setname_np("audio out");
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        promote_audio_realtime();
 
         const char* me = std::getenv("KZ_MUTE");
         const bool mute = me && *me == '1';
@@ -368,17 +432,33 @@ void audio_out_start(std::function<void(float*, double)> render) {
 
         CoreAudioDevice dev;
         bool have = false;
-        int reserve = 384; // ~8 ms jitter reserve on top of one callback + half block
-        if (silent_env()) {
-            kz_log("audio: silent sink (KZ_AUDIO_NULL=1), %d frames at %d Hz", BLOCK, RATE);
-        } else {
+        int reserve = 512; // ~10.7 ms jitter reserve on top of one callback + 1.5 blocks
+        int smooth_period = 512;
+        u64 period_decay_ticks = 0;
+        std::atomic<bool> device_changed{false};
+        const AudioObjectPropertyAddress default_dev_addr{
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        bool listener_added = false;
+
+        auto open_device = [&]() {
             have = dev.open(audio_device_channels());
             if (have) {
-                const u32 pre = 512 + BLOCK + u32(reserve);
+                const u32 pre = u32(smooth_period) + BLOCK + u32(reserve);
                 have = dev.start(pre);
             }
             if (!have)
                 kz_log("audio: no CoreAudio output device available, clock runs silently");
+        };
+
+        if (silent_env()) {
+            kz_log("audio: silent sink (KZ_AUDIO_NULL=1), %d frames at %d Hz", BLOCK, RATE);
+        } else {
+            open_device();
+            listener_added = AudioObjectAddPropertyListener(
+                kAudioObjectSystemObject, &default_dev_addr, default_device_listener, &device_changed) == noErr;
         }
 
         Limiter lim;
@@ -390,16 +470,39 @@ void audio_out_start(std::function<void(float*, double)> render) {
         clock.start(now_s());
 
         while (s.running.load(std::memory_order_relaxed)) {
+            if (!silent_env() && device_changed.exchange(false, std::memory_order_acquire)) {
+                kz_log("audio: default output device changed, reopening CoreAudio");
+                dev.close();
+                open_device();
+                seen_underruns = 0;
+                clock.primed = false;
+                clock.start(now_s());
+            }
+
             const double t = now_s();
             const double wait = clock.next - t;
             if (wait > 0.0) {
-                std::this_thread::sleep_for(std::chrono::duration<double>(wait));
+                sleep_until_s(clock.next);
             } else if (wait < -0.1) {
                 st.late++;
                 clock.start(now_s());
             }
 
-            const int period = have ? int(dev.ring.last_cb_frames.load(std::memory_order_relaxed)) : BLOCK;
+            int period = BLOCK;
+            if (have) {
+                const u32 last_cb = dev.ring.last_cb_frames.load(std::memory_order_relaxed);
+                const u32 peak_cb = dev.ring.peak_cb_frames.exchange(last_cb, std::memory_order_relaxed);
+                const int cb = int(std::max(last_cb, peak_cb));
+                if (cb > smooth_period) {
+                    smooth_period = cb;
+                    period_decay_ticks = 0;
+                } else if (++period_decay_ticks >= 187 && smooth_period > cb) {
+                    // Decay slowly (~1 s) so variable-size 44.1 kHz / Bluetooth callbacks don't oscillate target.
+                    smooth_period = std::max(cb, smooth_period - 32);
+                    period_decay_ticks = 0;
+                }
+                period = smooth_period;
+            }
             double target = double(period) + BLOCK * 1.5 + reserve;
             u32 buf = have ? dev.ring.buffered() : 0;
 
@@ -410,9 +513,12 @@ void audio_out_start(std::function<void(float*, double)> render) {
                     st.underruns++;
                     if (st.underruns <= 10 || st.underruns % 100 == 0)
                         kz_log("audio: underrun #%llu at block %llu", st.underruns, st.blocks);
-                    reserve = std::min(reserve + 128, 2400);
+                    reserve = std::min(reserve + 128, 1536);
                     target = double(period) + BLOCK * 1.5 + reserve;
-                    const u32 want_pad = u32(std::max(0.0, target - BLOCK - double(buf)));
+                    // Pad just enough to clear the immediate callback without injecting huge silence bursts;
+                    // BlockClock will smoothly rebuild the remaining reserve.
+                    const u32 max_pad = u32(std::min<int>(period + BLOCK * 2, 1024));
+                    const u32 want_pad = std::min(max_pad, u32(std::max(0.0, target - BLOCK - double(buf))));
                     if (want_pad) dev.ring.write(nullptr, want_pad);
                     buf = dev.ring.buffered();
                     clock.primed = false;
@@ -456,6 +562,9 @@ void audio_out_start(std::function<void(float*, double)> render) {
             }
         }
 
+        if (listener_added)
+            AudioObjectRemovePropertyListener(
+                kAudioObjectSystemObject, &default_dev_addr, default_device_listener, &device_changed);
         dev.close();
         if (dump) std::fclose(dump);
     });

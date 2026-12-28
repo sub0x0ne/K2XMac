@@ -56,6 +56,22 @@ static PPU_FUNC(run) {
     if (arg == 2) { ctx.r[11] = 41; ctx.r[3] = 0x100000002ull; kz_syscall(ctx, base); std::abort(); }
     ctx.r[3] = arg;
 }
+static std::atomic<u32> stress_counter{0};
+constexpr u32 stress_mtx = 0x20400, stress_attr = 0x20480;
+static PPU_FUNC(stress_run) {
+    auto mcall = [&](const char* name, u64 a1) {
+        ctx.r[3] = stress_mtx; ctx.r[4] = a1;
+        import_lookup(name)(ctx, base);
+        return u32(ctx.r[3]);
+    };
+    for (int i = 0; i < 2000; ++i) {
+        REQUIRE(mcall("sys_lwmutex_lock", 0) == OK);
+        const u32 v = stress_counter.load(std::memory_order_relaxed);
+        stress_counter.store(v + 1, std::memory_order_relaxed);
+        REQUIRE(mcall("sys_lwmutex_unlock", 0) == OK);
+    }
+    ctx.r[3] = 0;
+}
 int main() {
     mem_init();
     mem_commit(opd, 0x10000);
@@ -87,4 +103,50 @@ int main() {
     REQUIRE(thread_join(b) == OK && b->exit_code == 0x100000002ull);
     REQUIRE(thread_join(a) == EINVAL_ && passed == 2);
     REQUIRE(ld32(g_mem + image) == 0xfeedbeef);
+
+    // Contended lwmutex stress test: 4 guest threads locking/unlocking a shared counter
+    // to verify the uncontended fast path + waiter-count wakeup never lose a wakeup.
+    constexpr u32 stress_opd = 0x20020;
+    static PPUFunc* table2[] = {run, stress_run};
+    kz_func_table = table2;
+    kz_game.text_end = 0x10008;
+    st32(g_mem + stress_opd, 0x10004); st32(g_mem + stress_opd + 4, 0x1234);
+    st32(g_mem + stress_attr + 4, 0x20);
+    {
+        PPUContext init_ctx{};
+        init_ctx.r[3] = stress_mtx; init_ctx.r[4] = stress_attr;
+        import_lookup("sys_lwmutex_create")(init_ctx, g_mem);
+        REQUIRE(u32(init_ctx.r[3]) == OK);
+    }
+    decltype(a) workers[4];
+    for (int i = 0; i < 4; ++i) {
+        workers[i] = thread_new(stress_opd, u64(i), 1001, 0x10000, "lwstress", true);
+        thread_start(workers[i]);
+    }
+    // Concurrently read kz_guest_us() across clock stop/resume to verify seqlock monotonicity.
+    std::atomic<bool> stop_clock_test{false};
+    std::thread reader([&] {
+        u64 prev = kz_guest_us();
+        while (!stop_clock_test.load(std::memory_order_relaxed)) {
+            const u64 cur = kz_guest_us();
+            REQUIRE(cur >= prev);
+            prev = cur;
+        }
+    });
+    for (int i = 0; i < 10; ++i) {
+        kz_clock_stop(true);
+        sleep_us(200);
+        kz_clock_stop(false);
+        sleep_us(200);
+    }
+    stop_clock_test.store(true, std::memory_order_relaxed);
+    reader.join();
+    for (int i = 0; i < 4; ++i) REQUIRE(thread_join(workers[i]) == OK && workers[i]->exit_code == 0);
+    REQUIRE(stress_counter.load() == 8000);
+    {
+        PPUContext fin_ctx{};
+        fin_ctx.r[3] = stress_mtx;
+        import_lookup("sys_lwmutex_destroy")(fin_ctx, g_mem);
+        REQUIRE(u32(fin_ctx.r[3]) == OK);
+    }
 }

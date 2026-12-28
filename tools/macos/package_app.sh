@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${1:-$ROOT/build/gpu-arm64}"
 OUT_DIR="${2:-$ROOT/build/dist}"
-VERSION="${3:-1.3}"
+VERSION="${3:-1.4}"
 
 EXE="$BUILD_DIR/kz_headless"
 PPURECOMP="$BUILD_DIR/ppurecomp"
@@ -52,7 +52,13 @@ cp "$ROOT/tools/shaders/"*.py "$SDK/tools/shaders/"
 cp "$ROOT/tools/psarc/psarc.py" "$SDK/tools/psarc/psarc.py"
 cp "$ROOT/tools/versions/pspatch.py" "$SDK/tools/versions/pspatch.py"
 
-# Relocate RPATHs so K2XMac loads the bundled libMoltenVK.dylib from anywhere on disk.
+# Relocate RPATHs and libMoltenVK install name so K2XMac loads the bundled dylib from anywhere on disk.
+chmod u+w "$APP/Contents/Frameworks/libMoltenVK.dylib"
+install_name_tool -id "@rpath/libMoltenVK.dylib" "$APP/Contents/Frameworks/libMoltenVK.dylib"
+MVK_REF="$(otool -L "$APP/Contents/MacOS/K2XMac" | awk '/libMoltenVK\.dylib/{print $1; exit}')"
+if [[ -n "$MVK_REF" && "$MVK_REF" != "@rpath/libMoltenVK.dylib" ]]; then
+  install_name_tool -change "$MVK_REF" "@rpath/libMoltenVK.dylib" "$APP/Contents/MacOS/K2XMac"
+fi
 while IFS= read -r rpath; do
   [[ -n "$rpath" ]] && install_name_tool -delete_rpath "$rpath" "$APP/Contents/MacOS/K2XMac"
 done < <(otool -l "$APP/Contents/MacOS/K2XMac" | awk '/LC_RPATH/{f=1} f && /path /{print $2; f=0}')
@@ -109,12 +115,16 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <string>${VERSION}</string>
   <key>GCSupportsControllerUserInteraction</key>
   <true/>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.games</string>
   <key>LSArchitecturePriority</key>
   <array>
     <string>arm64</string>
   </array>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
+  <key>LSSupportsGameMode</key>
+  <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>

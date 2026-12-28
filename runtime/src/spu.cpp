@@ -102,6 +102,7 @@ static __forceinline void copy128(void* d, const void* s) {
     for (int i = 0; i < 4; i++) _mm256_storeu_si256((__m256i*)d + i, _mm256_loadu_si256((const __m256i*)s + i));
 }
 static std::atomic<u32> sleep_slots{ 0 };
+static std::atomic<u32> sleeping_spus{ 0 };
 static u32 sleep_slot() { thread_local u32 n = sleep_slots++ & 15; return n; }
 std::atomic<u64> spu_wait_stat[4];                           // sleeps, woken in time, line had changed without a wake-up, SPU time in sleeps (us)
 static __forceinline void lines_written(u32 ea, u32 size) {
@@ -110,6 +111,7 @@ static __forceinline void lines_written(u32 ea, u32 size) {
 #ifdef __APPLE__
     // Darwin uses a paired full fence instead of FlushProcessWriteBuffers.
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!sleeping_spus.load(std::memory_order_relaxed)) return;
 #else
     std::atomic_signal_fence(std::memory_order_seq_cst);
 #endif
@@ -170,6 +172,7 @@ static bool res_lost(SpuThread& t) {
     return ((res_word(t.res_ea).load(std::memory_order_acquire) ^ t.res_ver) & ~kResWaiters) || !same128(g_mem + t.res_ea, t.res_data);
 }
 static void line_sleep(SpuThread& t, std::atomic<u32>& w, u32 want, u32 ms) { // want: the word as it must still be, with the waiter bit set
+    sleeping_spus.fetch_add(1, std::memory_order_relaxed);
     auto& s = sleep_on[sleep_slot()]; s.store(t.res_ea, std::memory_order_seq_cst);
 #ifdef __APPLE__
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -187,6 +190,7 @@ static void line_sleep(SpuThread& t, std::atomic<u32>& w, u32 want, u32 ms) { //
         if (!woken && res_lost(t)) spu_wait_stat[2]++;
     }
     s.store(0, std::memory_order_release);
+    sleeping_spus.fetch_sub(1, std::memory_order_relaxed);
 }
 static void getllar(SpuThread& t, u32 lsa, u32 ea) {
     ea &= ~127u;
@@ -297,10 +301,17 @@ static void poll_events(SpuThread& t) {
 }
 // Reservation loss is the only event a program can sleep for: everything else is raised by the program itself or by time.
 static u32 wait_event(SpuThread& t) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    const u64 spin_until = gcm_time_ns() + 50000ull; // ~50 us
+#endif
     for (u32 n = 0;; n++) {
         poll_events(t);
         if (u32 e = t.ev_status & t.ev_mask) return e;
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (gcm_time_ns() < spin_until) { for (int i = 0; i < 32; i++) _mm_pause(); continue; }
+#else
         if (n < 256) { for (int i = 0; i < 8; i++) _mm_pause(); continue; }   // about 50 us
+#endif
         if (!t.res_ea) {
             if (!(t.ev_mask & SPU_EV_DEC)) spu_die(t, "waits for events %X but holds no reservation", t.ev_mask);
 #ifdef __APPLE__

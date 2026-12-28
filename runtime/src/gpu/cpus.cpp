@@ -5,7 +5,11 @@
 #include <intrin.h>
 #else
 #include <thread>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
 #endif
+#endif
+#include <algorithm>
 #include <cstdlib>
 unsigned cpu_count() {
     static const unsigned n = [] {
@@ -20,3 +24,15 @@ unsigned cpu_count() {
     }();
     return n;
 }
+#ifdef __APPLE__
+unsigned pcore_count() {
+    static const unsigned p = [] {
+        uint32_t n = 0;
+        size_t sz = sizeof(n);
+        if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &sz, nullptr, 0) == 0 && n > 0)
+            return unsigned(n);
+        return cpu_count();
+    }();
+    return std::min(p, cpu_count());
+}
+#endif

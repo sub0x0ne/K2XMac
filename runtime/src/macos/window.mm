@@ -8,11 +8,18 @@
 #include <cstdlib>
 #include <string>
 #ifdef KZ_UPSTREAM_GPU
+#include "../display_sync.h"
 namespace rsx { void vk_metal_layer_resized(); }
 static void notify_layer_changed() { rsx::vk_metal_layer_resized(); }
+static void notify_window_screen(NSWindow* win) {
+    NSScreen* screen = win.screen ?: NSScreen.mainScreen;
+    NSNumber* num = screen.deviceDescription[@"NSScreenNumber"];
+    display_window(reinterpret_cast<void*>(static_cast<uintptr_t>(num ? num.unsignedIntValue : 0u)));
+}
 #else
 void mvk_layer_changed();
 static void notify_layer_changed() { mvk_layer_changed(); }
+static void notify_window_screen(NSWindow*) {}
 #endif
 static std::atomic<bool> closing{}, paused{};
 bool window_closing() { return closing.load(); }
@@ -32,7 +39,10 @@ bool window_paused() { return paused.load(); }
 @property(nonatomic,copy) void (^render)(void*);
 @property BOOL boot;
 @property BOOL opened;
+@property BOOL inFullscreen;
+@property BOOL cursorHidden;
 - (void)openWindow;
+- (void)updateCursorVisibility;
 @end
 @implementation SceneWindow
 - (void)applicationDidFinishLaunching:(NSNotification*)note {
@@ -50,6 +60,7 @@ bool window_paused() { return paused.load(); }
     self.window.contentAspectRatio = NSMakeSize(16,9);
     self.window.contentMinSize = NSMakeSize(384,216);
     self.window.title = self.boot ? @"K2XMac · MoltenVK" : @"Afterglow — K2XMac · MoltenVK";
+    self.window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
     NSView* view = self.window.contentView;
@@ -64,6 +75,7 @@ bool window_paused() { return paused.load(); }
     view.wantsLayer = YES;
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
+    notify_window_screen(self.window);
     [NSApp activateIgnoringOtherApps:YES];
     if (self.boot && self.window.isKeyWindow) mac_input_focus(true);
     layer.drawableSize = [view convertRectToBacking:view.bounds].size;
@@ -73,8 +85,41 @@ bool window_paused() { return paused.load(); }
         dispatch_async(dispatch_get_main_queue(),^{ [self.window close]; });
     });
 }
-- (void)windowDidBecomeKey:(NSNotification*)note { if (self.boot) mac_input_focus(true); }
-- (void)windowDidResignKey:(NSNotification*)note { if (self.boot) mac_input_focus(false); }
+- (void)updateCursorVisibility {
+    const BOOL wantHidden = self.boot && self.inFullscreen && self.window.isKeyWindow && NSApp.isActive;
+    if (wantHidden == self.cursorHidden) return;
+    self.cursorHidden = wantHidden;
+    if (wantHidden) [NSCursor hide];
+    else [NSCursor unhide];
+}
+- (void)applicationDidBecomeActive:(NSNotification*)note { [self updateCursorVisibility]; }
+- (void)applicationDidResignActive:(NSNotification*)note { [self updateCursorVisibility]; }
+- (void)windowDidBecomeKey:(NSNotification*)note {
+    if (self.boot) mac_input_focus(true);
+    [self updateCursorVisibility];
+}
+- (void)windowDidResignKey:(NSNotification*)note {
+    if (self.boot) mac_input_focus(false);
+    [self updateCursorVisibility];
+}
+- (void)windowWillEnterFullScreen:(NSNotification*)note {
+    self.inFullscreen = YES;
+    [self updateCursorVisibility];
+}
+- (void)windowDidEnterFullScreen:(NSNotification*)note {
+    self.inFullscreen = YES;
+    notify_window_screen(self.window);
+    [self updateCursorVisibility];
+}
+- (void)windowWillExitFullScreen:(NSNotification*)note {
+    self.inFullscreen = NO;
+    [self updateCursorVisibility];
+}
+- (void)windowDidExitFullScreen:(NSNotification*)note {
+    self.inFullscreen = NO;
+    notify_window_screen(self.window);
+    [self updateCursorVisibility];
+}
 - (void)windowDidResize:(NSNotification*)note {
     NSView* view=self.window.contentView;
     CAMetalLayer* layer=(CAMetalLayer*)view.layer;
@@ -85,13 +130,15 @@ bool window_paused() { return paused.load(); }
     layer.drawableSize=size;
     notify_layer_changed();
 }
-- (void)windowDidChangeBackingProperties:(NSNotification*)note { [self windowDidResize:note]; }
-- (void)windowDidMiniaturize:(NSNotification*)note { paused.store(true); }
-- (void)windowDidDeminiaturize:(NSNotification*)note { paused.store(false); }
+- (void)windowDidChangeBackingProperties:(NSNotification*)note { notify_window_screen(self.window); [self windowDidResize:note]; }
+- (void)windowDidChangeScreen:(NSNotification*)note { notify_window_screen(self.window); }
+- (void)windowDidMiniaturize:(NSNotification*)note { paused.store(true); [self updateCursorVisibility]; }
+- (void)windowDidDeminiaturize:(NSNotification*)note { paused.store(false); [self updateCursorVisibility]; }
 - (BOOL)windowShouldClose:(NSWindow*)window {
     // A guest can block indefinitely without flipping. Don't join it on the
     // UI thread or tear down the layer underneath an active FIFO. Automatic
     // completion uses -close, which bypasses this user-close callback.
+    if (self.cursorHidden) { self.cursorHidden = NO; [NSCursor unhide]; }
     if (self.boot) { mac_input_stop(); std::_Exit(0); }
     // Preview: let its loop finish the in-flight drawable before releasing the layer.
     closing.store(true);
@@ -102,6 +149,7 @@ bool window_paused() { return paused.load(); }
     return NSTerminateCancel;
 }
 - (void)windowWillClose:(NSNotification*)note {
+    if (self.cursorHidden) { self.cursorHidden = NO; [NSCursor unhide]; }
     if (self.boot) mac_input_stop();
     [NSApp stop:nil];
     // A timer-driven close can happen inside nextEventMatchingMask:. Wake

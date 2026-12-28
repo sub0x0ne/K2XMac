@@ -44,24 +44,31 @@ static std::atomic_ref<u32> lw_word(u32 a, u32 o) { return std::atomic_ref<u32>(
 
 static u32 lw_lock(u32 a, u32 me, u64 usec) {
     auto own = lw_word(a, 0); u32 raw = bs(me);
-    if (own.load() == raw) {
+    u32 cur = LW_FREE;
+    if (own.compare_exchange_strong(cur, raw, std::memory_order_acquire, std::memory_order_relaxed)) {
+        st32(P(a + 12), 1); return OK;
+    }
+    if (cur == raw) {
         if (!(ld32(P(a + 8)) & 0x10)) return EDEADLK_;
         st32(P(a + 12), ld32(P(a + 12)) + 1); return OK;
     }
-    const u64 end = kz_guest_us() + usec; // the game's clock, as in wait_for
-#ifdef _WIN32
+    const u64 end = usec ? kz_guest_us() + usec : 0; // the game's clock, as in wait_for
     auto wait = lw_word(a, 4);
-#endif
     for (int spin = 0;; spin++) {
-        u32 cur = LW_FREE;
-        if (own.compare_exchange_strong(cur, raw)) { st32(P(a + 12), 1); return OK; }
+        cur = LW_FREE;
+        if (own.compare_exchange_strong(cur, raw, std::memory_order_acquire, std::memory_order_relaxed)) {
+            st32(P(a + 12), 1); return OK;
+        }
         if (cur == bs(LW_DEAD)) return EINVAL_;
         if (!ld32(P(a + 8))) { static std::mutex lm; static std::map<u32, int> seen; std::lock_guard lg(lm); if (!seen[a]++) kz_log("lwmutex %08X was never created: lock refused (owner word %08X, lr %08X)", a, bs(cur), (u32)thread_self()->ctx.lr); return ESRCH_; } // never created: lv2 finds no sleep queue and fails. libmixer locks eight such mutexes (0x7A1D68) and ignores the error
         if (spin < 200) { _mm_pause(); continue; }
 #ifdef __APPLE__
-        const auto now = kz_guest_us();
+        const u64 now = usec ? kz_guest_us() : 0;
         if (usec && now >= end) return ETIMEDOUT_;
-        kz::darwin::wait_word(P(a), own, cur, usec ? std::min<u64>(end - now, 1000000) : 0);
+        wait.fetch_add(1, std::memory_order_seq_cst);
+        if (own.load(std::memory_order_seq_cst) == cur)
+            kz::darwin::wait_word(P(a), own, cur, usec ? std::min<u64>(end - now, 1000000) : 0);
+        wait.fetch_sub(1, std::memory_order_relaxed);
 #else
         DWORD ms = INFINITE;
         if (usec) {
@@ -74,16 +81,17 @@ static u32 lw_lock(u32 a, u32 me, u64 usec) {
 }
 static u32 lw_unlock(u32 a, u32 me) {
     auto own = lw_word(a, 0);
-    if (own.load() != bs(me)) return EPERM_;
+    if (own.load(std::memory_order_relaxed) != bs(me)) return EPERM_;
     u32 n = ld32(P(a + 12)) - 1; st32(P(a + 12), n);
-#ifdef __APPLE__
     if (!n) {
-        own.store(LW_FREE);
-        kz::darwin::wake(P(a));
-    }
+        own.store(LW_FREE, std::memory_order_seq_cst);
+        if (lw_word(a, 4).load(std::memory_order_seq_cst))
+#ifdef __APPLE__
+            kz::darwin::wake(P(a));
 #else
-    if (!n) { own.store(LW_FREE); if (lw_word(a, 4).load()) WakeByAddressSingle(P(a)); }
+            WakeByAddressSingle(P(a));
 #endif
+    }
     return OK;
 }
 static void sys_lwmutex_create(PPUContext& ctx, u8*) {
@@ -326,7 +334,11 @@ bool syscall_dispatch(PPUContext& ctx, u8* base, u32 n) {
         WaitForSingleObject(t->handle, INFINITE); t->joinable = false; if (A32(1)) st64(P(A(1)), t->exit_code); return ret(OK); }
     case 45: { GuestThread* t = thread_find(A(0)); if (!t) return ret(ESRCH_); t->joinable = false; return ret(OK); }
 #endif
-    case 47: { GuestThread* t = thread_find(A(0)); if (!t) return ret(ESRCH_); t->prio = (s32)A32(1); return ret(OK); } // recorded only: host scheduling is left to Windows
+    case 47: { GuestThread* t = thread_find(A(0)); if (!t) return ret(ESRCH_); const s32 p = (s32)A32(1); t->prio = p;
+#ifdef __APPLE__
+        if (t == thread_self() && p < 1001) thread_critical();
+#endif
+        return ret(OK); }
     case 48: { GuestThread* t = thread_find(A(0)); if (!t) return ret(ESRCH_); st32(P(A(1)), (u32)t->prio); return ret(OK); }
     case 82: { auto f = std::make_shared<EvFlag>(); f->bits = A(2); st32(P(A(0)), obj_add(f)); return ret(OK); } // event_flag_create(id*, attr*, init)
     case 83: return ret(obj_del<EvFlag>(A32(0)));

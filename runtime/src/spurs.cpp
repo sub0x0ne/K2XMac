@@ -312,7 +312,22 @@ static unsigned __stdcall worker_main(void* p) {
 #else
     wchar_t n[32]; swprintf(n, 32, L"SPURS %08X.%u", in.ea, me.index); SetThreadDescription(GetCurrentThread(), n);
 #endif
+#ifdef __APPLE__
+    if (in.nspus == 1) {
+        // Dedicated single-SPU SPURS instance (audio mixer / Snd.NextSynth): always keep
+        // interactive QoS so audio never starves behind rendering or physics workers.
+        thread_critical();
+    } else if (me.group != G_TASKS && pcore_count() >= 8) {
+        thread_critical();
+    } else {
+        // On Macs with <= 6 P-cores (e.g. 4P+6E MacBook Air), run bulk SPURS workers at
+        // USER_INITIATED so they spread across E-cores + spare P-cores without preempting
+        // main, RSX FIFO/recorder, or audio threads.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    }
+#else
     if (in.nspus > 1 && me.group != G_TASKS) thread_critical();
+#endif
 #ifdef __APPLE__
     uint64_t tid = 0;
     pthread_threadid_np(nullptr, &tid);
@@ -322,7 +337,9 @@ static unsigned __stdcall worker_main(void* p) {
     ULONG guard = 0x8000; SetThreadStackGuarantee(&guard); me.tid = GetCurrentThreadId();
     me.fiber = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH); spu_bind(me.spu);
 #endif
+#if !(defined(__APPLE__) && defined(__aarch64__))
     static const int spins = [] { if (const char* e = getenv("KZ_SPINS")) return atoi(e); u32 n = cpu_count(); return n >= 8 ? 100 : 20; }();
+#endif
     while (!in.quit) {
         auto& bell = in.bells[me.group]; u32 epoch = bell.epoch.load(); bool more = false;
         {
@@ -336,7 +353,23 @@ static unsigned __stdcall worker_main(void* p) {
             }
         }
         if (me.wid < 0) {
+#if defined(__APPLE__) && defined(__aarch64__)
+            // ARM64 yield is ~1 cycle (not ~30 ns like x86 pause); bound the spin by wall time (~10 us)
+            // so SPURS workers catch back-to-back jobs without kernel futex round-trips.
+            static const u64 spin_ns = [] {
+                if (const char* e = getenv("KZ_SPINS")) return u64(std::max(0, atoi(e))) * 100ull;
+                return cpu_count() >= 8 ? 10000ull : 2000ull;
+            }();
+            if (spin_ns) {
+                const u64 deadline = gcm_time_ns() + spin_ns;
+                while (bell.epoch.load(std::memory_order_relaxed) == epoch) {
+                    for (int k = 0; k < 32; ++k) _mm_pause();
+                    if (gcm_time_ns() >= deadline) break;
+                }
+            }
+#else
             for (int i = 0; i < spins && bell.epoch.load(std::memory_order_relaxed) == epoch; i++) _mm_pause();
+#endif
             if (jobs_on && in.nspus > 1) timeline("sleep", 0, me.index);
             bell.sleepers++; if (!in.quit) bell.epoch.wait(epoch); bell.sleepers--;
             continue;
