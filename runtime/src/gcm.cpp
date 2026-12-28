@@ -202,7 +202,7 @@ void input_soon() {
             const bool behind = flip_gap > period * 1.12;
             double blank = last_release + period;
             while (blank < now) blank += period;
-            if (!behind && need < period * .85 && blank - need > now + .2 && blank - need - now < period * .8)
+            if (!behind && need < period * .85 && blank - need > now + .2)
                 until = blank - need;
         }
     }

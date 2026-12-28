@@ -2,6 +2,7 @@
 #include "boot.h"
 #include "hle.h"
 #include "pad_input.h"
+void spawn_guard_init();
 #ifdef KZ_MOLTENVK
 #ifdef KZ_UPSTREAM_GPU
 #include "gpu/vk.h"
@@ -183,6 +184,7 @@ int main(int argc, char** argv) {
 #ifdef KZ_UPSTREAM_GPU
         if (std::getenv("KZ_USER")) port_settings_load();
 #endif
+        spawn_guard_init();
     } else {
         image.opd = mem_alloc(8, 0x10000);
         if (!image.opd) return 2;

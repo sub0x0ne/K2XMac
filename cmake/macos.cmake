@@ -29,6 +29,7 @@ target_sources(kz_host PRIVATE runtime/src/fiber.cpp runtime/src/macos/switch.S
   runtime/src/macos/headless_input.cpp runtime/src/offline.cpp runtime/src/macos/offline_http.cpp
   runtime/src/gcm.cpp
   runtime/src/save_store.cpp runtime/src/savedata.cpp runtime/src/trophy.cpp runtime/src/macos/storage.cpp
+  runtime/src/spawn_guard.cpp
   runtime/src/font.cpp runtime/src/audio.cpp runtime/src/macos/audio_out.cpp
   runtime/src/codecs.cpp runtime/src/h264.cpp runtime/src/ac3.cpp runtime/src/macos/decoders.cpp)
 target_link_libraries(kz_host PRIVATE
