@@ -7,7 +7,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD_DIR="${1:-$ROOT/build/gpu-arm64}"
 OUT_DIR="${2:-$ROOT/build/dist}"
-VERSION="${3:-1.4.1}"
+VERSION="${3:-1.4.2}"
 
 EXE="$BUILD_DIR/kz_headless"
 PPURECOMP="$BUILD_DIR/ppurecomp"
@@ -147,6 +147,14 @@ if otool -L "$APP/Contents/MacOS/K2XMac" "$APP/Contents/Frameworks/libMoltenVK.d
   echo "error: non-portable library path found!" >&2
   exit 1
 fi
+for bin in "$APP/Contents/MacOS/K2XMac" "$APP/Contents/MacOS/ppurecomp" "$APP/Contents/Frameworks/libMoltenVK.dylib"; do
+  minos="$(otool -l "$bin" | awk '/LC_BUILD_VERSION/{f=1} f && /minos /{print $2; exit}')"
+  echo "minos $(basename "$bin"): ${minos:-unknown}"
+  if [[ -z "$minos" ]] || ! python3 -c "import sys; a=tuple(int(x) for x in sys.argv[1].split('.')); b=(14,0); sys.exit(0 if a <= b else 1)" "$minos"; then
+    echo "error: $(basename "$bin") has minos=${minos:-unknown} > 14.0 (rebuild with CMAKE_OSX_DEPLOYMENT_TARGET=14.0)" >&2
+    exit 1
+  fi
+done
 codesign --verify --deep --strict "$APP"
 
 ZIP="$OUT_DIR/K2XMac-${VERSION}-arm64.zip"
